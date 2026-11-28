@@ -422,6 +422,17 @@ namespace DnsServerCore.Dns.Zones
 
                 DnsDatagram notifyRequest = new DnsDatagram(0, false, DnsOpcode.Notify, true, false, false, false, false, false, DnsResponseCode.NoError, new DnsQuestionRecord[] { new DnsQuestionRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN) }, _entries[DnsResourceRecordType.SOA]);
 
+                if ((_zoneTransferTsigKeyNames is not null) && (_dnsServer.TsigKeys is not null))
+                {
+                    foreach (string keyName in _zoneTransferTsigKeyNames)
+                    {
+                        if (_dnsServer.TsigKeys.TryGetValue(keyName, out TsigKey key))
+                        {
+                            notifyRequest = notifyRequest.SignRequest(key, 300);
+                            break;
+                        }
+                    }
+                }
 
                 DnsDatagram response = await client.RawResolveAsync(notifyRequest);
 

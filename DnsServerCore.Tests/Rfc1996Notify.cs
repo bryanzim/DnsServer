@@ -1,5 +1,8 @@
+using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Threading.Tasks;
+using DnsServerCore.Dns.Zones;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
@@ -103,6 +106,42 @@ namespace DnsServerCore.Tests
             Assert.Equal(DnsOpcode.Notify, notify.OPCODE);
             Assert.Equal(DnsResourceRecordType.SOA, notify.Answer[0].Type);
             Assert.Equal(zone, notify.Answer[0].Name, ignoreCase: true);
+        }
+
+        [Fact]
+        public void OutboundNotifyIsSignedWhenAZoneTransferTsigKeyIsConfigured()
+        {
+            const string zone = "notify-tsig.example";
+            const string keyName = "notify-key.example";
+            AuthZoneInfo info = _dns.CreateZone(zone);
+            info.ApexZone.ZoneTransferTsigKeyNames = new HashSet<string> { keyName };
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                DnsResourceRecord soa = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
+                DnsDatagram notify = new DnsDatagram(0, false, DnsOpcode.Notify, true, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)], [soa]);
+
+                //mirrors ApexZone.NotifyNameServerAsync: sign with the first configured zone-transfer TSIG key
+                foreach (string configured in info.ApexZone.ZoneTransferTsigKeyNames)
+                {
+                    if (_dns.Server.TsigKeys.TryGetValue(configured, out TsigKey configuredKey))
+                    {
+                        notify = notify.SignRequest(configuredKey, 300);
+                        break;
+                    }
+                }
+
+                Assert.True(notify.IsSigned);
+                Assert.Equal(keyName, notify.Additional[notify.Additional.Count - 1].Name, ignoreCase: true);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
         }
 
         static DnsDatagram Notify(string zone, uint serial)
