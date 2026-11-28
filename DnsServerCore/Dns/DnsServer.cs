@@ -2178,6 +2178,12 @@ namespace DnsServerCore.Dns
             return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
         }
 
+        //RFC 9250 §4.2.1: DoQ clients must set the DNS Message ID to 0
+        internal static bool IsValidDoqMessageId(DnsDatagram request)
+        {
+            return request.Identifier == 0;
+        }
+
         //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
         internal static DnsDatagram CreateIxfrUdpOverflowResponse(DnsDatagram request, DnsDatagram oversizedResponse, ushort udpPayloadSize)
         {
@@ -2582,6 +2588,13 @@ namespace DnsServerCore.Dns
                     cancellationTokenSource.Cancel(); //cancel delay task
 
                     request = await task;
+                    if (!IsValidDoqMessageId(request))
+                    {
+                        //RFC 9250 §4.2.1: a non-zero Message ID is a protocol error
+                        quicStream.Abort(QuicAbortDirection.Both, (long)DnsOverQuicErrorCodes.DOQ_PROTOCOL_ERROR);
+                        return;
+                    }
+
                     request.SetMetadata(dnsEP);
                 }
 
