@@ -1,7 +1,9 @@
 using System.Collections.Generic;
 using System.Net;
+using System.Threading.Tasks;
 using DnsServerCore.Dns.Zones;
 using TechnitiumLibrary.Net;
+using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 using Xunit;
 
@@ -89,6 +91,26 @@ namespace DnsServerCore.Tests
             Assert.Contains(records, record => record.Name.StartsWith("allow-query.ext.", System.StringComparison.OrdinalIgnoreCase));
             Assert.Contains(records, record => record.Name.StartsWith("allow-transfer.ext.", System.StringComparison.OrdinalIgnoreCase));
             Assert.Equal(AuthZoneType.Primary, catalogZone.GetZoneTypeProperty(member));
+        }
+
+        [Fact]
+        public async Task UnsupportedSecondaryCatalogVersionClearsProvisionedMembers()
+        {
+            const string catalog = "bad-version.catalog.example";
+            AuthZoneInfo info = _dns.Server.AuthZoneManager.CreateSecondaryCatalogZone(catalog, [new NameServerAddress(IPAddress.Loopback)]);
+            SecondaryCatalogZone secondary = Assert.IsType<SecondaryCatalogZone>(info.ApexZone);
+
+            DnsResourceRecord soa = new DnsResourceRecord(catalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 2, 900, 300, 604800, 900));
+            DnsResourceRecord ns = new DnsResourceRecord(catalog, DnsResourceRecordType.NS, DnsClass.IN, 900, new DnsNSRecordData("ns.example"));
+            DnsResourceRecord version = new DnsResourceRecord("version." + catalog, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData("1"));
+            _dns.Server.AuthZoneManager.SyncZoneTransferRecords(catalog, [soa, ns, version, soa]);
+
+            secondary.ReplaceMembersIndexForTests(new Dictionary<string, string> { ["stranded.example"] = "label.zones." + catalog });
+            Assert.Contains("stranded.example", secondary.GetAllMemberZoneNames());
+
+            await secondary.ApplyCatalogAfterZoneTransferAsync();
+
+            Assert.Empty(secondary.GetAllMemberZoneNames());
         }
     }
 }

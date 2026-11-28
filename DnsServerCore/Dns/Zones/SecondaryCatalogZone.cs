@@ -131,7 +131,7 @@ namespace DnsServerCore.Dns.Zones
             string version = GetVersion();
             if ((version is null) || !version.Equals("2", StringComparison.OrdinalIgnoreCase))
             {
-                _dnsServer.LogManager.Write("Failed to provision Secondary Catalog zone '" + ToString() + "': catalog version not supported.");
+                await RejectUnsupportedCatalogVersionAsync();
                 return;
             }
 
@@ -194,7 +194,7 @@ namespace DnsServerCore.Dns.Zones
             string version = GetVersion();
             if ((version is null) || !version.Equals("2", StringComparison.OrdinalIgnoreCase))
             {
-                _dnsServer.LogManager.Write("Failed to provision Secondary Catalog zone '" + ToString() + "': catalog version not supported.");
+                await RejectUnsupportedCatalogVersionAsync();
                 return;
             }
 
@@ -788,6 +788,23 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
+        //RFC 9432: unsupported catalog version must not leave provisioned members stranded against unusable catalog data
+        async Task RejectUnsupportedCatalogVersionAsync()
+        {
+            _dnsServer.LogManager.Write("Failed to provision Secondary Catalog zone '" + ToString() + "': catalog version not supported.");
+
+            if (_membersIndex.Count == 0)
+                return;
+
+            Dictionary<string, object> membersToRemove = new Dictionary<string, object>();
+            foreach (string memberName in _membersIndex.Keys)
+                membersToRemove.Add(memberName, null);
+
+            await AddAndRemoveMemberZonesAsync(membersToRemove, new Dictionary<string, string>());
+            _membersIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            _dnsServer.AuthZoneManager.SaveZoneFile(_name);
+        }
+
         private string GetVersion()
         {
             string domain = "version." + _name;
@@ -798,6 +815,16 @@ namespace DnsServerCore.Dns.Zones
 
             return null;
 
+        }
+
+        internal Task ApplyCatalogAfterZoneTransferAsync()
+        {
+            return FinalizeZoneTransferAsync();
+        }
+
+        internal void ReplaceMembersIndexForTests(IReadOnlyDictionary<string, string> members)
+        {
+            _membersIndex = new Dictionary<string, string>(members, StringComparer.OrdinalIgnoreCase);
         }
 
         private string GetChangeOfOwnershipProperty(string memberZoneDomain)
