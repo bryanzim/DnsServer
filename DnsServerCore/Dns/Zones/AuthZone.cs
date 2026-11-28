@@ -1092,33 +1092,39 @@ namespace DnsServerCore.Dns.Zones
                     break;
 
                 case DnsResourceRecordType.ANY:
-                    List<DnsResourceRecord> records = new List<DnsResourceRecord>(_entries.Count * 2);
-
-                    foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in _entries)
                     {
-                        switch (entry.Key)
-                        {
-                            case DnsResourceRecordType.FWD:
-                            case DnsResourceRecordType.APP:
-                                //skip records
-                                continue;
+                        //RFC 8482: return a single HINFO instead of every RRset at the owner name
+                        bool hasData = false;
 
-                            case DnsResourceRecordType.RRSIG:
-                            case DnsResourceRecordType.NSEC:
-                            case DnsResourceRecordType.NSEC3:
-                                if (!dnssecOk)
+                        foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in _entries)
+                        {
+                            switch (entry.Key)
+                            {
+                                case DnsResourceRecordType.FWD:
+                                case DnsResourceRecordType.APP:
                                     continue;
 
-                                records.AddRange(entry.Value);
-                                break;
+                                case DnsResourceRecordType.RRSIG:
+                                case DnsResourceRecordType.NSEC:
+                                case DnsResourceRecordType.NSEC3:
+                                    if (!dnssecOk)
+                                        continue;
 
-                            default:
-                                records.AddRange(entry.Value);
+                                    break;
+                            }
+
+                            if (FilterDisabledRecords(entry.Key, entry.Value).Count > 0)
+                            {
+                                hasData = true;
                                 break;
+                            }
                         }
-                    }
 
-                    return FilterDisabledRecords(type, records);
+                        if (!hasData)
+                            return Array.Empty<DnsResourceRecord>();
+
+                        return [new DnsResourceRecord(_name, DnsResourceRecordType.HINFO, DnsClass.IN, 3600, new DnsHINFORecordData("RFC8482", ""))];
+                    }
 
                 default:
                     {
