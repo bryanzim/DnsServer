@@ -3146,7 +3146,16 @@ namespace DnsServerCore.Dns
                     return await ProcessNotifyQueryAsync(request, remoteEP, protocol);
 
                 case DnsOpcode.Update:
-                    return await ProcessUpdateQueryAsync(request, remoteEP, protocol, tsigAuthenticatedKeyName);
+                    try
+                    {
+                        return await ProcessUpdateQueryAsync(request, remoteEP, protocol, tsigAuthenticatedKeyName);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write(remoteEP, protocol, ex);
+
+                        return ServerFailure(request, false, ex, DnsServerResponseType.Authoritative);
+                    }
 
                 default:
                     return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NotImplemented, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
@@ -3603,6 +3612,13 @@ namespace DnsServerCore.Dns
                                         {
                                             if (!uRecord.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase) && (_authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.NS).Count > 0))
                                             {
+                                                RevertOriginalRRSets();
+                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            }
+
+                                            if (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
+                                            {
+                                                //CNAME exclusivity also covers DNAME (RFC 6672 section 2.3 / RFC 2136 YXRRSet)
                                                 RevertOriginalRRSets();
                                                 return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                             }

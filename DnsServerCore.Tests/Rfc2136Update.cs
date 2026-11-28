@@ -186,6 +186,22 @@ namespace DnsServerCore.Tests
             Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(zone, name, DnsResourceRecordType.DNAME));
         }
 
+        [Fact]
+        public async Task DnameBesideACnameIsYxRrSet()
+        {
+            const string zone = "dname-cname-update.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone).Update = AuthZoneUpdate.Allow;
+            _dns.Set(zone, name, DnsResourceRecordType.CNAME, new DnsCNAMERecordData("other.example"));
+
+            DnsResourceRecord dname = DnsTest.Record(name, DnsResourceRecordType.DNAME, DnsClass.IN, 300, new DnsDNAMERecordData("dst.example.net"));
+            DnsDatagram response = await _dns.QueryAsync(Update(zone, null, dname));
+
+            Assert.Equal(DnsResponseCode.YXRRSet, response.RCODE);
+            Assert.NotEmpty(_dns.Server.AuthZoneManager.GetRecords(zone, name, DnsResourceRecordType.CNAME));
+            Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(zone, name, DnsResourceRecordType.DNAME));
+        }
+
         static DnsDatagram Update(string zone, DnsResourceRecord prerequisite, DnsResourceRecord update)
         {
             // RDLENGTH is filled in when the record is written. The update checks read that length.
