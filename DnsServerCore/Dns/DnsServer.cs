@@ -2171,10 +2171,11 @@ namespace DnsServerCore.Dns
         }
 
 
-        //preserve DO on truncated OPT (RFC 3225)
-        DnsDatagram CreateUdpTruncatedResponse(DnsDatagram request, DnsDatagram response)
+        //preserve DO and EDNS options (COOKIE/EDE/ECS) on truncated OPT (RFC 3225 / 7873)
+        internal DnsDatagram CreateUdpTruncatedResponse(DnsDatagram request, DnsDatagram response)
         {
-            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+            IReadOnlyList<EDnsOption> options = (response.EDNS is null) || (response.EDNS.Options.Count == 0) ? null : response.EDNS.Options;
+            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
         }
 
         //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
