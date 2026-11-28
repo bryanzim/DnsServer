@@ -19,6 +19,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using System;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.EDnsOptions;
@@ -152,7 +153,7 @@ namespace DnsServerCore.Dns
 
         static byte[] ComputeHash(byte[] secret, byte[] clientCookie, IPAddress clientAddress, byte[] timestamp)
         {
-            byte[] addressBytes = clientAddress.GetAddressBytes();
+            byte[] addressBytes = NormalizeClientAddress(clientAddress).GetAddressBytes();
             byte[] message = new byte[clientCookie.Length + addressBytes.Length + timestamp.Length];
             Buffer.BlockCopy(clientCookie, 0, message, 0, clientCookie.Length);
             Buffer.BlockCopy(addressBytes, 0, message, clientCookie.Length, addressBytes.Length);
@@ -165,6 +166,15 @@ namespace DnsServerCore.Dns
                 Buffer.BlockCopy(full, 0, truncated, 0, SERVER_COOKIE_LENGTH);
                 return truncated;
             }
+        }
+
+        //RFC 9018: bind the cookie to a stable client IP; map IPv4-mapped IPv6 to IPv4
+        internal static IPAddress NormalizeClientAddress(IPAddress clientAddress)
+        {
+            if ((clientAddress.AddressFamily == AddressFamily.InterNetworkV6) && clientAddress.IsIPv4MappedToIPv6)
+                return clientAddress.MapToIPv4();
+
+            return clientAddress;
         }
 
         static uint ToUnixTime(DateTime utc)

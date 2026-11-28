@@ -118,6 +118,23 @@ namespace DnsServerCore.Tests
             Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Parse("192.0.2.1"), secret, out _, out _));
         }
 
+        [Fact]
+        public void Ipv4MappedAddressSharesTheIpv4ServerCookie()
+        {
+            byte[] secret = new byte[16];
+            for (int i = 0; i < secret.Length; i++)
+                secret[i] = (byte)(i + 1);
+
+            byte[] clientCookie = [21, 22, 23, 24, 25, 26, 27, 28];
+            IPAddress ipv4 = IPAddress.Parse("192.0.2.50");
+            IPAddress mapped = IPAddress.Parse("::ffff:192.0.2.50");
+            byte[] serverCookie = DnsCookies.GenerateServerCookie(secret, clientCookie, ipv4);
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), mapped, secret, out _, out _));
+            Assert.Equal(ipv4, DnsCookies.NormalizeClientAddress(mapped));
+        }
+
         static void bogousFill(byte[] buffer)
         {
             for (int i = 0; i < buffer.Length; i++)
