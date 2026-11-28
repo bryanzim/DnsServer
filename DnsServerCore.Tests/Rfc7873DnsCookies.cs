@@ -91,6 +91,19 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task MultipleCookieOptionsAreFormatError()
+        {
+            const string zone = "multi-cookie.example";
+            _dns.CreateZone(zone);
+
+            byte[] clientCookie = [1, 2, 3, 4, 5, 6, 7, 8];
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, options: [CookieOption(clientCookie), CookieOption(clientCookie)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.FormatError, response.RCODE);
+        }
+
+        [Fact]
         public void ServerCookieIsBoundToTheClientAddress()
         {
             byte[] secret = new byte[16];

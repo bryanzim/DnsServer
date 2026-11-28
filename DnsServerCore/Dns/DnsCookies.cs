@@ -52,16 +52,19 @@ namespace DnsServerCore.Dns
                 return CookieCheck.Absent;
 
             EDnsUnknownOptionData cookieData = null;
+            int cookieCount = 0;
 
             foreach (EDnsOption option in edns.Options)
             {
                 if (option.Code != EDnsOptionCode.COOKIE)
                     continue;
 
+                cookieCount++;
+                if (cookieCount > 1)
+                    return CookieCheck.Malformed; //RFC 7873 section 5.2: more than one COOKIE option is FORMERR
+
                 if (option.Data is EDnsUnknownOptionData unknown)
                     cookieData = unknown;
-
-                break;
             }
 
             if (cookieData is null)
