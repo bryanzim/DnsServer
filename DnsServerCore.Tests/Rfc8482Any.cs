@@ -59,6 +59,21 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task ApexAnyReturnsASingleHinfo()
+        {
+            const string zone = "any-apex.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, zone, DnsResourceRecordType.TXT, new DnsTXTRecordData("apex"));
+
+            DnsDatagram response = await _dns.QueryAsync(zone, DnsResourceRecordType.ANY);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.Single(response.Answer);
+            Assert.Equal(DnsResourceRecordType.HINFO, response.Answer[0].Type);
+            Assert.Equal(zone, response.Answer[0].Name, ignoreCase: true);
+        }
+
+        [Fact]
         public async Task UdpAnyDoesNotForceTruncation()
         {
             const string zone = "any-udp.example";

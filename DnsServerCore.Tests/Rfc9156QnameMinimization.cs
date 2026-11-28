@@ -1,3 +1,9 @@
+using System.Net;
+using System.Reflection;
+using System.Threading.Tasks;
+using TechnitiumLibrary.Net.Dns;
+using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
+using TechnitiumLibrary.Net.Dns.ResourceRecords;
 using Xunit;
 
 namespace DnsServerCore.Tests
@@ -32,6 +38,73 @@ namespace DnsServerCore.Tests
             {
                 _dns.Server.QnameMinimization = previous;
             }
+        }
+
+        [Fact]
+        public void RootZoneCutMinimizesToTheNextLabel()
+        {
+            DnsQuestionRecord question = new DnsQuestionRecord("www.example.com", DnsResourceRecordType.TXT, DnsClass.IN);
+            SetZoneCut(question, "");
+
+            Assert.Equal("com", GetMinimizedName(question));
+            Assert.Equal(DnsResourceRecordType.A, GetMinimizedType(question));
+
+            SetZoneCut(question, "com");
+            Assert.Equal("example.com", GetMinimizedName(question));
+
+            SetZoneCut(question, "example.com");
+            Assert.Equal("www.example.com", GetMinimizedName(question));
+            Assert.Equal(DnsResourceRecordType.A, GetMinimizedType(question));
+        }
+
+        [Fact]
+        public void DsQueryKeepsDsAsTheMinimizedType()
+        {
+            DnsQuestionRecord question = new DnsQuestionRecord("example.com", DnsResourceRecordType.DS, DnsClass.IN);
+            SetZoneCut(question, "");
+
+            Assert.Equal("com", GetMinimizedName(question));
+            Assert.Equal(DnsResourceRecordType.DS, GetMinimizedType(question));
+        }
+
+        [Fact]
+        public async Task AuthoritativeAnswersStillUseTheFullQnameWhenMinimizationIsOn()
+        {
+            Assert.True(_dns.Server.QnameMinimization);
+
+            const string zone = "qname-local.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, name, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.90")));
+
+            DnsDatagram response = await _dns.QueryAsync(name, DnsResourceRecordType.A);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.Equal(name, response.Question[0].Name, ignoreCase: true);
+            DnsResourceRecord answer = DnsTest.Find(response.Answer, DnsResourceRecordType.A, name);
+            Assert.NotNull(answer);
+            Assert.Equal(IPAddress.Parse("192.0.2.90"), ((DnsARecordData)answer.RDATA).Address);
+        }
+
+        static void SetZoneCut(DnsQuestionRecord question, string zoneCut)
+        {
+            PropertyInfo property = typeof(DnsQuestionRecord).GetProperty("ZoneCut", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(property);
+            property.SetValue(question, zoneCut);
+        }
+
+        static string GetMinimizedName(DnsQuestionRecord question)
+        {
+            PropertyInfo property = typeof(DnsQuestionRecord).GetProperty("MinimizedName", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(property);
+            return Assert.IsType<string>(property.GetValue(question));
+        }
+
+        static DnsResourceRecordType GetMinimizedType(DnsQuestionRecord question)
+        {
+            PropertyInfo property = typeof(DnsQuestionRecord).GetProperty("MinimizedType", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(property);
+            return Assert.IsType<DnsResourceRecordType>(property.GetValue(question));
         }
     }
 }
