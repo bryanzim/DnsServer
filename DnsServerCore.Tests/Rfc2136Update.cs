@@ -260,6 +260,16 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void NonSoaSerialBumpDoesNotCollapseAHighSerialToZero()
+        {
+            //null updateSerial means bump-only and must not feed RFC 1982 wrap against serial 0
+            Assert.Equal(0x80000002u, ApexZone.GetNewSerialForTests(0x80000001u, null, false));
+            Assert.Equal(0x10u, ApexZone.GetNewSerialForTests(0xfffffff0u, 0x10u, false));
+            //an explicit SOA update may still adopt serial 0 when it is newer in sequence space
+            Assert.Equal(0u, ApexZone.GetNewSerialForTests(0x80000001u, 0u, false));
+        }
+
+        [Fact]
         public async Task FailedMultiRrUpdateLeavesSerialAndPartialAddsUnchanged()
         {
             const string zone = "atomic-revert.example";

@@ -845,7 +845,8 @@ namespace DnsServerCore.Dns.Zones
                     }
                     else
                     {
-                        uint serial = GetNewSerial(oldSoa.Serial, 0, oldSoaRecord.GetAuthSOARecordInfo().UseSoaSerialDateScheme);
+                        //no SOA update RRset — increment only; do not treat 0 as an RFC 1982 candidate serial
+                        uint serial = GetNewSerial(oldSoa.Serial, null, oldSoaRecord.GetAuthSOARecordInfo().UseSoaSerialDateScheme);
 
                         newSoaRecord = new DnsResourceRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN, oldSoaRecord.TTL, new DnsSOARecordData(oldSoa.PrimaryNameServer, oldSoa.ResponsiblePerson, serial, oldSoa.Refresh, oldSoa.Retry, oldSoa.Expire, oldSoa.Minimum)) { Tag = oldSoaRecord.Tag };
                     }
@@ -934,6 +935,12 @@ namespace DnsServerCore.Dns.Zones
 
         protected static uint GetNewSerial(uint oldSerial, uint updateSerial, bool useSoaSerialDateScheme)
         {
+            return GetNewSerial(oldSerial, (uint?)updateSerial, useSoaSerialDateScheme);
+        }
+
+        //null updateSerial means "bump only" — never treat 0 as a wrap-around candidate (RFC 1982)
+        protected static uint GetNewSerial(uint oldSerial, uint? updateSerial, bool useSoaSerialDateScheme)
+        {
             if (useSoaSerialDateScheme)
             {
                 string strOldSerial = oldSerial.ToString();
@@ -975,17 +982,23 @@ namespace DnsServerCore.Dns.Zones
                 }
             }
 
-            //default — RFC 2136 §3.4.2.2 / RFC 1982: use the update serial only when it is greater
+            //default — RFC 2136 §3.4.2.2 / RFC 1982: adopt updateSerial only when newer in sequence space
             uint serial = oldSerial;
 
-            if (DnsSOARecordData.IsZoneUpdateAvailable(serial, updateSerial))
-                serial = updateSerial;
+            if (updateSerial.HasValue && DnsSOARecordData.IsZoneUpdateAvailable(serial, updateSerial.Value))
+                serial = updateSerial.Value;
             else if (serial < uint.MaxValue)
                 serial++;
             else
                 serial = 1;
 
             return serial;
+        }
+
+        //test hook for the non-SOA bump path (null update serial)
+        internal static uint GetNewSerialForTests(uint oldSerial, uint? updateSerial, bool useSoaSerialDateScheme)
+        {
+            return GetNewSerial(oldSerial, updateSerial, useSoaSerialDateScheme);
         }
 
         internal void SetSoaSerial(uint newSerial)
