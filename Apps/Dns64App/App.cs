@@ -197,7 +197,8 @@ namespace Dns64
             if (!synthesizeAAAA)
                 return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, newAnswer, response.Authority, response.Additional) { Tag = response.Tag };
 
-            DnsDatagram aRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(question.Name, DnsResourceRecordType.A, DnsClass.IN)]);
+            //side A lookup must keep the client's CD so DNSSEC validation matches the AAAA request
+            DnsDatagram aRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [new DnsQuestionRecord(question.Name, DnsResourceRecordType.A, DnsClass.IN)]);
             DnsDatagram newResponse = await _dnsServer.DirectQueryAsync(aRequest, remoteEP, 2000);
             if (newResponse?.Answer is null)
                 return response;
@@ -267,7 +268,7 @@ namespace Dns64
             //RFC 6147 section 5.5: a synthesized AAAA is not DNSSEC secure, so the AD bit must not be copied
             DnsDatagram SynthesizedResponse(DnsDatagram aResponse, List<DnsResourceRecord> answer)
             {
-                return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, false, response.CheckingDisabled, aResponse.RCODE, response.Question, answer, aResponse.Authority, aResponse.Additional) { Tag = response.Tag };
+                return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, aResponse.RCODE, response.Question, answer, aResponse.Authority, aResponse.Additional) { Tag = response.Tag };
             }
         }
 

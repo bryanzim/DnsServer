@@ -119,6 +119,9 @@ namespace DnsServerCore.Tests
             Assert.NotNull(filtered);
             Assert.True(filtered.CheckingDisabled);
             Assert.False(filtered.AuthenticData);
+            Assert.NotNull(dns.LastSideRequest);
+            Assert.True(dns.LastSideRequest.CheckingDisabled);
+            Assert.Equal(DnsResourceRecordType.A, dns.LastSideRequest.Question[0].Type);
         }
 
         [Fact]
@@ -241,12 +244,15 @@ namespace DnsServerCore.Tests
 
         sealed class FilterAaaaSoaServer : SoaServer
         {
+            public DnsDatagram LastSideRequest;
+
             public FilterAaaaSoaServer(uint ttl, uint minimum)
                 : base(ttl, minimum)
             { }
 
             public override Task<DnsDatagram> DirectQueryAsync(DnsDatagram request, IPEndPoint remoteEP, int timeout = 4000, CancellationToken cancellationToken = default)
             {
+                LastSideRequest = request;
                 return DirectQueryAsync(request.Question[0], timeout, cancellationToken);
             }
 

@@ -209,7 +209,8 @@ namespace FilterAaaa
             if (!filterDomain)
                 return response;
 
-            DnsDatagram aRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(qname, DnsResourceRecordType.A, DnsClass.IN)]);
+            //side A lookup must keep the client's CD so DNSSEC validation matches the AAAA request
+            DnsDatagram aRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [new DnsQuestionRecord(qname, DnsResourceRecordType.A, DnsClass.IN)]);
             DnsDatagram aResponse = await _dnsServer!.DirectQueryAsync(aRequest, remoteEP, 2000);
 
             if (aResponse.RCODE != DnsResponseCode.NoError)

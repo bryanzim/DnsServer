@@ -71,6 +71,22 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task SideAddressLookupEchoesTheCheckingDisabledBit()
+        {
+            const string name = "cd.example";
+            IPAddress ipv4 = IPAddress.Parse("1.2.3.4");
+            _dns.Answer = _ => Address(name, ipv4, 300);
+
+            DnsDatagram request = new DnsDatagram(21, false, DnsOpcode.StandardQuery, false, false, true, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN)]);
+            DnsDatagram response = await _app.PostProcessAsync(request, _client, DnsTransportProtocol.Udp, Nodata(name, 21, authenticData: true, soaTtl: 100));
+
+            Assert.True(response.CheckingDisabled);
+            Assert.NotNull(_dns.LastSideRequest);
+            Assert.True(_dns.LastSideRequest.CheckingDisabled);
+            Assert.Equal(DnsResourceRecordType.A, _dns.LastSideRequest.Question[0].Type);
+        }
+
+        [Fact]
         public async Task ExistingAaaaSuppressesSynthesis()
         {
             const string name = "dual.example";
@@ -273,9 +289,12 @@ namespace DnsServerCore.Tests
 
             public int DirectQueries { get; private set; }
 
+            public DnsDatagram LastSideRequest { get; private set; }
+
             public Task<DnsDatagram> DirectQueryAsync(DnsDatagram request, IPEndPoint remoteEP, int timeout = 4000, CancellationToken cancellationToken = default)
             {
                 DirectQueries++;
+                LastSideRequest = request;
                 return Task.FromResult(Answer(request));
             }
 
