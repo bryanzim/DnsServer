@@ -4672,12 +4672,17 @@ namespace DnsServerCore.Dns
                         new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Other, "CNAME loop detected at " + cnameLoopDetectedDomain + "."))
                     };
                 }
+                else if (queryCount >= MAX_CNAME_HOPS)
+                {
+                    rcode = DnsResponseCode.ServerFailure;
+                    options = new List<EDnsOption>(4)
+                    {
+                        new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Other, "CNAME/DNAME hop limit exceeded."))
+                    };
+                }
                 else
                 {
-                    if (queryCount >= MAX_CNAME_HOPS)
-                        rcode = DnsResponseCode.ServerFailure;
-                    else
-                        rcode = newResponse.RCODE;
+                    rcode = newResponse.RCODE;
                 }
 
                 if (newAuthority.Count == 0)

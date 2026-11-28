@@ -6,6 +6,7 @@ using System.Net;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
+using TechnitiumLibrary.Net.Dns.EDnsOptions;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 using Xunit;
 
@@ -57,6 +58,26 @@ namespace DnsServerCore.Tests
             DnsResourceRecord address = DnsTest.Find(response.Answer, DnsResourceRecordType.A, "target." + zone);
             Assert.NotNull(address);
             Assert.Equal(IPAddress.Parse("192.0.2.2"), ((DnsARecordData)address.RDATA).Address);
+        }
+
+        [Fact]
+        public async Task CnameLoopReturnsServerFailureWithEde()
+        {
+            const string zone = "cname-loop-ede.example";
+            _dns.CreateZone(zone);
+            _dns.Set(zone, "a." + zone, DnsResourceRecordType.CNAME, new DnsCNAMERecordData("b." + zone));
+            _dns.Set(zone, "b." + zone, DnsResourceRecordType.CNAME, new DnsCNAMERecordData("a." + zone));
+
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("a." + zone, DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232);
+            DnsDatagram response = await _dns.QueryAsync(request);
+
+            Assert.Equal(DnsResponseCode.ServerFailure, response.RCODE);
+            Assert.NotNull(response.EDNS);
+            Assert.Contains(response.EDNS.Options, option =>
+                (option.Code == EDnsOptionCode.EXTENDED_DNS_ERROR) &&
+                (option.Data is EDnsExtendedDnsErrorOptionData ede) &&
+                ede.InfoCode == EDnsExtendedDnsErrorCode.Other &&
+                ede.ExtraText.Contains("loop", System.StringComparison.OrdinalIgnoreCase));
         }
 
         [Fact]
