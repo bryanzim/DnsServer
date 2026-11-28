@@ -68,15 +68,19 @@ namespace DnsBlockList
 
         #region private
 
-        private static bool TryParseDnsblDomain(string qName, string appRecordName, out IPAddress? address, out string? domain)
+        internal static bool TryParseDnsblDomain(string qName, string appRecordName, out IPAddress? address, out string? domain)
         {
-            qName = qName.Substring(0, qName.Length - appRecordName.Length - 1);
+            string recordSuffix = appRecordName;
+            if (recordSuffix.StartsWith("*.", StringComparison.Ordinal))
+                recordSuffix = recordSuffix.Substring(2);
+
+            qName = qName.Substring(0, qName.Length - recordSuffix.Length - 1);
 
             string[] parts = qName.Split('.');
             string lastPart = parts[parts.Length - 1];
 
             //only a reversed IPv4 address or an IPv6 nibble name is an address query; a hex label such as "de" is a domain
-            if (((parts.Length == 4) && byte.TryParse(lastPart, out _)) || ((parts.Length == 32) && byte.TryParse(lastPart, NumberStyles.HexNumber, null, out _)))
+            if (((parts.Length == 4) && byte.TryParse(lastPart, out _)) || ((parts.Length == 32) && (lastPart.Length == 1) && byte.TryParse(lastPart, NumberStyles.HexNumber, null, out _)))
             {
                 switch (parts.Length)
                 {
@@ -110,7 +114,7 @@ namespace DnsBlockList
 
                             for (int i = 0, j = parts.Length - 1; (i < 16) && (j > 0); i++, j -= 2)
                             {
-                                if (!byte.TryParse(parts[j], NumberStyles.HexNumber, null, out byte high) || !byte.TryParse(parts[j - 1], NumberStyles.HexNumber, null, out byte low))
+                                if ((parts[j].Length != 1) || (parts[j - 1].Length != 1) || !byte.TryParse(parts[j], NumberStyles.HexNumber, null, out byte high) || !byte.TryParse(parts[j - 1], NumberStyles.HexNumber, null, out byte low))
                                 {
                                     parsed = false;
                                     break;
