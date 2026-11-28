@@ -4505,7 +4505,7 @@ namespace DnsServerCore.Dns
                 if (!DnsClient.IsDomainNameValid(cnameDomain))
                 {
                     //do not resolve invalid domain name
-                    newResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.FormatError, request.Question);
+                    newResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question);
                     break;
                 }
 
@@ -4785,7 +4785,7 @@ namespace DnsServerCore.Dns
                 if (queryIsAllowed || string.IsNullOrEmpty(domain) || !DnsClient.IsDomainNameValid(domain))
                     return null;
 
-                DnsDatagram aliasRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(domain, request.Question[0].Type, request.Question[0].Class)], null, null, null, _udpPayloadSize);
+                DnsDatagram aliasRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [new DnsQuestionRecord(domain, request.Question[0].Type, request.Question[0].Class)], null, null, null, _udpPayloadSize);
 
                 if (request.Metadata is not null)
                     aliasRequest.SetMetadata(request.Metadata.NameServer);
@@ -4984,7 +4984,7 @@ namespace DnsServerCore.Dns
 
                 // the alias name exists, so an empty block must not negative-cache it
                 IReadOnlyList<DnsResourceRecord> blockedAuthority = (queryName is null) ? null : GetAliasNodataAuthority(queryName, response.Authority);
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, null, blockedAuthority, blockedAliasResponse.Additional) { Tag = blockedAliasResponse.Tag };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, blockedAuthority, blockedAliasResponse.Additional) { Tag = blockedAliasResponse.Tag };
             }
 
             DnsResponseCode rcode = DnsResponseCode.NoError;
@@ -5283,7 +5283,7 @@ namespace DnsServerCore.Dns
                 if (string.IsNullOrEmpty(aliasDomain) || !DnsClient.IsDomainNameValid(aliasDomain))
                     continue;
 
-                DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(aliasDomain, request.Question[0].Type, request.Question[0].Class)], null, null, null, _udpPayloadSize);
+                DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [new DnsQuestionRecord(aliasDomain, request.Question[0].Type, request.Question[0].Class)], null, null, null, _udpPayloadSize);
 
                 if (request.Metadata is not null)
                     newRequest.SetMetadata(request.Metadata.NameServer);
@@ -5311,7 +5311,7 @@ namespace DnsServerCore.Dns
                     answer.AddRange(blockedAnswer);
 
                 //include blocked response additional section to pass on Extended DNS Errors
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, response.RecursionDesired, response.RecursionAvailable, false, false, blockedResponse.RCODE, request.Question, answer, blockedResponse.Authority, blockedResponse.Additional) { Tag = blockedResponse.Tag };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, blockedResponse.RCODE, request.Question, answer, blockedResponse.Authority, blockedResponse.Additional) { Tag = blockedResponse.Tag };
             }
 
             return response;

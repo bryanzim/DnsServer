@@ -2,10 +2,12 @@ using DnsServerCore.ApplicationCommon;
 using DnsServerCore.Dns;
 using DnsServerCore.Dns.Zones;
 using System.Net;
+using System.Reflection;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
+using DnsClient = TechnitiumLibrary.Net.Dns.DnsClient;
 using Xunit;
 
 namespace DnsServerCore.Tests
@@ -95,6 +97,52 @@ namespace DnsServerCore.Tests
 
                 Assert.Equal(DnsServerResponseType.Blocked, response.Tag);
                 Assert.True(response.CheckingDisabled);
+            }
+            finally
+            {
+                _dns.Server.EnableBlocking = previous;
+            }
+        }
+
+        [Fact]
+        public async Task InvalidCnameFollowFormatErrorEchoesCheckingDisabled()
+        {
+            const string zone = "cd-cname-formerr.example";
+            string invalidTarget = new string('x', 64) + ".example";
+            Assert.False(DnsClient.IsDomainNameValid(invalidTarget));
+
+            _dns.CreateZone(zone);
+            DnsCNAMERecordData cname = new DnsCNAMERecordData("placeholder.example");
+            FieldInfo domain = typeof(DnsCNAMERecordData).GetField("_domain", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(domain);
+            domain.SetValue(cname, invalidTarget);
+            _dns.Set(zone, "alias." + zone, DnsResourceRecordType.CNAME, cname);
+
+            DnsDatagram request = new DnsDatagram(6, false, DnsOpcode.StandardQuery, false, false, true, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("alias." + zone, DnsResourceRecordType.A, DnsClass.IN)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.FormatError, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+        }
+
+        [Fact]
+        public async Task BlockedCnameTargetEchoesCheckingDisabled()
+        {
+            const string zone = "cd-cname-block.example";
+            const string target = "blocked-target.cd-cname-block.example";
+            bool previous = _dns.Server.EnableBlocking;
+            _dns.Server.EnableBlocking = true;
+            _dns.CreateZone(zone);
+            _dns.Set(zone, "www." + zone, DnsResourceRecordType.CNAME, new DnsCNAMERecordData(target));
+            _dns.Server.BlockedZoneManager.BlockZone(target);
+
+            try
+            {
+                DnsDatagram request = new DnsDatagram(7, false, DnsOpcode.StandardQuery, false, false, true, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("www." + zone, DnsResourceRecordType.A, DnsClass.IN)]);
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.True(response.CheckingDisabled);
+                Assert.Equal(DnsServerResponseType.Blocked, response.Tag);
             }
             finally
             {
