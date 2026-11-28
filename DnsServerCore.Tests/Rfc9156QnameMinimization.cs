@@ -139,6 +139,21 @@ namespace DnsServerCore.Tests
             Assert.Equal(DnsResourceRecordType.TXT, GetMinimizedType(txt));
         }
 
+        [Fact]
+        public void FinalLabelNeverNeedsADisableAndRequeryForQtype()
+        {
+            // After MinimizedType returns the original QTYPE at the final label, Type == MinimizedType is always true.
+            // DnsClient no longer keeps a dead "disable QNAME min and re-query" arm for that case.
+            foreach (DnsResourceRecordType type in new[] { DnsResourceRecordType.MX, DnsResourceRecordType.TXT, DnsResourceRecordType.SRV, DnsResourceRecordType.A, DnsResourceRecordType.AAAA, DnsResourceRecordType.DS })
+            {
+                DnsQuestionRecord question = new DnsQuestionRecord("host.example.org", type, DnsClass.IN);
+                SetZoneCut(question, "example.org");
+                Assert.Equal(question.Name, GetMinimizedName(question), ignoreCase: true);
+                Assert.Equal(type, GetMinimizedType(question));
+                Assert.Equal(question.Type, GetMinimizedType(question));
+            }
+        }
+
         static void SetZoneCut(DnsQuestionRecord question, string zoneCut)
         {
             PropertyInfo property = typeof(DnsQuestionRecord).GetProperty("ZoneCut", BindingFlags.Instance | BindingFlags.NonPublic);
