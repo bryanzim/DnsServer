@@ -1093,37 +1093,33 @@ namespace DnsServerCore.Dns.Zones
 
                 case DnsResourceRecordType.ANY:
                     {
-                        //RFC 8482: return a single HINFO instead of every RRset at the owner name
-                        bool hasData = false;
-
+                        //RFC 8482: return a minimal answer instead of every RRset at the owner name
                         foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in _entries)
                         {
                             switch (entry.Key)
                             {
                                 case DnsResourceRecordType.FWD:
                                 case DnsResourceRecordType.APP:
-                                    continue;
-
                                 case DnsResourceRecordType.RRSIG:
                                 case DnsResourceRecordType.NSEC:
                                 case DnsResourceRecordType.NSEC3:
-                                    if (!dnssecOk)
-                                        continue;
-
-                                    break;
+                                    continue;
                             }
 
-                            if (FilterDisabledRecords(entry.Key, entry.Value).Count > 0)
+                            IReadOnlyList<DnsResourceRecord> filteredRecords = FilterDisabledRecords(entry.Key, entry.Value);
+                            if (filteredRecords.Count == 0)
+                                continue;
+
+                            if (dnssecOk)
                             {
-                                hasData = true;
-                                break;
+                                //under DO, return one real RRset with its RRSIG instead of an unsigned synthetic HINFO
+                                return AppendRRSigTo(filteredRecords);
                             }
+
+                            return [new DnsResourceRecord(_name, DnsResourceRecordType.HINFO, DnsClass.IN, 3600, new DnsHINFORecordData("RFC8482", ""))];
                         }
 
-                        if (!hasData)
-                            return Array.Empty<DnsResourceRecord>();
-
-                        return [new DnsResourceRecord(_name, DnsResourceRecordType.HINFO, DnsClass.IN, 3600, new DnsHINFORecordData("RFC8482", ""))];
+                        return Array.Empty<DnsResourceRecord>();
                     }
 
                 default:

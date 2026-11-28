@@ -1,3 +1,5 @@
+using DnsServerCore.Dns.Dnssec;
+using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
@@ -71,6 +73,30 @@ namespace DnsServerCore.Tests
             Assert.False(response.Truncation);
             Assert.Single(response.Answer);
             Assert.Equal(DnsResourceRecordType.HINFO, response.Answer[0].Type);
+        }
+
+        [Fact]
+        public async Task DnssecAwareAnyReturnsOneSignedRrsetInsteadOfUnsignedHinfo()
+        {
+            const string zone = "any-dnssec.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, name, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.82")));
+            _dns.Add(zone, name, DnsResourceRecordType.TXT, new DnsTXTRecordData("signed"));
+
+            DnssecPrivateKey ksk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.KeySigningKey);
+            DnssecPrivateKey zsk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.ZoneSigningKey);
+            _dns.Server.AuthZoneManager.SignPrimaryZone(zone, ksk, zsk, 3600, false);
+
+            DnsDatagram response = await _dns.QueryAsync(name, DnsResourceRecordType.ANY, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.DoesNotContain(response.Answer, record => record.Type == DnsResourceRecordType.HINFO);
+            Assert.Contains(response.Answer, record => (record.Type == DnsResourceRecordType.A) || (record.Type == DnsResourceRecordType.TXT));
+            Assert.Contains(response.Answer, record => record.Type == DnsResourceRecordType.RRSIG);
+
+            int dataTypes = response.Answer.Count(record => (record.Type != DnsResourceRecordType.RRSIG) && (record.Type != DnsResourceRecordType.NSEC) && (record.Type != DnsResourceRecordType.NSEC3));
+            Assert.Equal(1, dataTypes);
         }
     }
 }
