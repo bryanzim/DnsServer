@@ -4076,7 +4076,8 @@ namespace DnsServerCore.Dns
 
             if (request.Question[0].Type == DnsResourceRecordType.IXFR)
             {
-                if ((request.Authority.Count == 1) && (request.Authority[0].Type == DnsResourceRecordType.SOA))
+                //RFC 1995 §2: Authority SOA owner must be the IXFR zone name
+                if ((request.Authority.Count == 1) && (request.Authority[0].Type == DnsResourceRecordType.SOA) && request.Authority[0].Name.Equals(request.Question[0].Name, StringComparison.OrdinalIgnoreCase))
                     xfrRecords = _authZoneManager.QueryIncrementalZoneTransferRecords(request.Question[0].Name, request.Authority[0]);
                 else
                     return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };

@@ -49,6 +49,21 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task IxfrWithAMismatchedAuthoritySoaOwnerIsFormatError()
+        {
+            const string zone = "ixfr-owner.example";
+            AuthZoneInfo info = _dns.CreateZone(zone);
+            info.ZoneTransfer = AuthZoneTransfer.Allow;
+            DnsResourceRecord current = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
+            DnsSOARecordData soa = (DnsSOARecordData)current.RDATA;
+            DnsResourceRecord wrongOwner = new DnsResourceRecord("other.example", DnsResourceRecordType.SOA, DnsClass.IN, current.TTL, new DnsSOARecordData(soa.PrimaryNameServer, soa.ResponsiblePerson, soa.Serial, soa.Refresh, soa.Retry, soa.Expire, soa.Minimum));
+
+            DnsDatagram response = await _dns.QueryAsync(Ixfr(zone, wrongOwner, false));
+
+            Assert.Equal(DnsResponseCode.FormatError, response.RCODE);
+        }
+
+        [Fact]
         public async Task IxfrReturnsTheDeltaAndThenOnlyTheCurrentSoa()
         {
             const string zone = "ixfr.example";
