@@ -3119,7 +3119,8 @@ namespace DnsServerCore.Dns
 
             IReadOnlyList<EDnsOption> finalOptions = options.Count == 0 ? null : options;
             ushort udpPayloadSize = response.EDNS is null ? _udpPayloadSize : response.EDNS.UdpPayloadSize;
-            EDnsHeaderFlags ednsFlags = response.EDNS is null ? (request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) : response.EDNS.Flags;
+            //RFC 3225: echo DO from the query; do not inherit a cleared DO from unsigned/app replies
+            EDnsHeaderFlags ednsFlags = request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None;
 
             if (response.EDNS is not null)
                 return response.CloneWithEDnsOptions(udpPayloadSize, response.EDNS.ExtendedRCODE, response.EDNS.Version, ednsFlags, finalOptions);

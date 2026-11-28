@@ -42,6 +42,56 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task UnsignedZonePositiveAnswerEchoesDo()
+        {
+            const string zone = "do-positive.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.80")));
+
+            bool previous = _dns.Server.DnssecValidation;
+            try
+            {
+                _dns.Server.DnssecValidation = false;
+                DnsDatagram request = new DnsDatagram(3, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("www." + zone, DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.A, "www." + zone));
+                Assert.NotNull(response.EDNS);
+                Assert.True(response.DnssecOk);
+            }
+            finally
+            {
+                _dns.Server.DnssecValidation = previous;
+            }
+        }
+
+        [Fact]
+        public async Task UnsignedZoneNodataEchoesDo()
+        {
+            const string zone = "do-nodata.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.81")));
+
+            bool previous = _dns.Server.DnssecValidation;
+            try
+            {
+                _dns.Server.DnssecValidation = false;
+                DnsDatagram request = new DnsDatagram(4, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("www." + zone, DnsResourceRecordType.AAAA, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                Assert.Null(DnsTest.Find(response.Answer, DnsResourceRecordType.AAAA));
+                Assert.NotNull(response.EDNS);
+                Assert.True(response.DnssecOk);
+            }
+            finally
+            {
+                _dns.Server.DnssecValidation = previous;
+            }
+        }
+
+        [Fact]
         public async Task AuthoritativeResponseClearsDoWhenQueryOmitsIt()
         {
             const string zone = "do-clear.example";
