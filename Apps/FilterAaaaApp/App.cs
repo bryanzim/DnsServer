@@ -248,7 +248,8 @@ namespace FilterAaaa
                     else
                         authority = [NegativeCache.WithNegativeCacheTtl([new DnsResourceRecord(qname, DnsResourceRecordType.SOA, DnsClass.IN, _defaultTtl, new DnsSOARecordData(_dnsServer.ServerDomain, _dnsServer.ResponsiblePerson.Address, 1, 3600, 900, 86400, _defaultTtl))])[0]];
 
-                    return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, false, response.RecursionDesired, response.RecursionAvailable, false, false, DnsResponseCode.NoError, response.Question, answer, authority) { Tag = response.Tag };
+                    //AD false for a synthesized NODATA; echo CD from the request (RFC 4035)
+                    return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, false, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, DnsResponseCode.NoError, response.Question, answer, authority) { Tag = response.Tag };
                 }
             }
 

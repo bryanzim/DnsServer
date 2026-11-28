@@ -92,6 +92,22 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task FilterAaaaNodataEchoesTheCheckingDisabledBit()
+        {
+            FilterAaaaSoaServer dns = new FilterAaaaSoaServer(7200, 60);
+            FilterAaaa.App app = new FilterAaaa.App();
+            await app.InitializeAsync(dns, "{ \"enableFilterAaaa\": true, \"defaultTtl\": 30, \"bypassLocalZones\": false, \"bypassNetworks\": [], \"bypassDomains\": [], \"filterDomains\": [] }");
+
+            DnsDatagram request = new DnsDatagram(7, false, DnsOpcode.StandardQuery, false, false, true, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("www.nodata.example", DnsResourceRecordType.AAAA, DnsClass.IN)]);
+            DnsDatagram response = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, true, true, false, true, DnsResponseCode.NoError, request.Question, [new DnsResourceRecord("www.nodata.example", DnsResourceRecordType.AAAA, DnsClass.IN, 300, new DnsAAAARecordData(IPAddress.Parse("2001:db8::1")))]);
+            DnsDatagram filtered = await app.PostProcessAsync(request, Endpoint(), DnsTransportProtocol.Udp, response);
+
+            Assert.NotNull(filtered);
+            Assert.True(filtered.CheckingDisabled);
+            Assert.False(filtered.AuthenticData);
+        }
+
+        [Fact]
         public async Task BlockListNodataUsesTheNegativeSoaTtl()
         {
             string folder = Path.Combine(Path.GetTempPath(), "dnsbl-nodata-" + Guid.NewGuid().ToString("n"));
