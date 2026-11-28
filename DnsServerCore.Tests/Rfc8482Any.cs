@@ -122,6 +122,23 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void CachedAnyDoesNotPreferNodataOverARealRrset()
+        {
+            const string name = "www.any-nodata.example";
+            DnsResourceRecord a = new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.85")));
+            DnsResourceRecord soa = new DnsResourceRecord("any-nodata.example", DnsResourceRecordType.SOA, DnsClass.IN, 60, new DnsSOARecordData("ns.example", "hostadmin.any-nodata.example", 1, 900, 300, 86400, 60));
+            _dns.Server.CacheZoneManager.CacheResponse(new DnsDatagram(0, true, DnsOpcode.StandardQuery, false, false, false, true, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)], [a]));
+            _dns.Server.CacheZoneManager.CacheResponse(new DnsDatagram(0, true, DnsOpcode.StandardQuery, true, false, false, true, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN)], null, [soa]));
+
+            DnsDatagram cached = _dns.Server.CacheZoneManager.Query(new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.ANY, DnsClass.IN)]), false);
+
+            Assert.NotNull(cached);
+            Assert.Equal(DnsResponseCode.NoError, cached.RCODE);
+            Assert.Single(cached.Answer);
+            Assert.Equal(DnsResourceRecordType.HINFO, cached.Answer[0].Type);
+        }
+
+        [Fact]
         public void CachedDnssecAwareAnyReturnsOneRealRrsetInsteadOfHinfo()
         {
             const string name = "www.any-cache-do.example";

@@ -463,7 +463,7 @@ namespace DnsServerCore.Dns.Zones
 
                 case DnsResourceRecordType.ANY:
                     {
-                        //serve a cached NXDOMAIN/NODATA/failure for ANY before synthesizing a minimal answer
+                        //serve a cached NXDOMAIN for ANY before synthesizing a minimal answer; NODATA/failure for one type must not hide other RRsets
                         foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in entries)
                         {
                             switch (entry.Key)
@@ -474,7 +474,7 @@ namespace DnsServerCore.Dns.Zones
                             }
 
                             IReadOnlyList<DnsResourceRecord> special = ValidateRRSet(entry.Value, serveStale, false);
-                            if ((special.Count > 0) && (special[0].RDATA is DnsCache.DnsSpecialCacheRecordData))
+                            if ((special.Count > 0) && (special[0].RDATA is DnsCache.DnsSpecialCacheRecordData splRecord) && (splRecord.Type == DnsCache.DnsSpecialCacheRecordType.NegativeCache) && (splRecord.RCODE == DnsResponseCode.NxDomain))
                                 return special;
                         }
 
