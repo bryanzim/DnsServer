@@ -183,6 +183,22 @@ namespace DnsServerCore.Tests
             Assert.False(DhcpServer.ShouldPublishInformDns(_scope, inform, "inform-host.dhcp.example", true));
         }
 
+        [Fact]
+        public void RemoveUsesTheScopeDomainZoneEvenWhenAChildZoneExists()
+        {
+            const string childZone = "child.dhcp.example";
+            const string host = "pc.dhcp.example";
+            IPAddress address = IPAddress.Parse("192.0.2.21");
+            Assert.NotNull(_dns.CreateZone(childZone));
+
+            Lease lease = new Lease(LeaseType.Dynamic, host, DhcpMessageHardwareAddressType.Ethernet, "00-11-22-33-44-aa", address, null);
+            _dhcp.AddDnsEntries(_scope, lease);
+            Assert.Single(_dns.Server.AuthZoneManager.GetRecords(Zone, host, DnsResourceRecordType.A));
+
+            _dhcp.RemoveDnsEntries(_scope, lease);
+            Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(Zone, host, DnsResourceRecordType.A));
+        }
+
         void Publish(string hostName, string address)
         {
             Lease lease = new Lease(LeaseType.Dynamic, hostName, DhcpMessageHardwareAddressType.Ethernet, "00-11-22-33-44-55", IPAddress.Parse(address), null);

@@ -1466,8 +1466,8 @@ namespace DnsServerCore.Dhcp
                 string reverseDomain = Zone.GetReverseZone(address, 32);
                 string reverseZoneName = null;
 
-                //remove from forward zone
-                AuthZoneInfo zoneInfo = _dnsServer.AuthZoneManager.FindAuthZoneInfo(domain);
+                //remove from forward zone — same lookup as AddDnsEntries (scope domain, not the host FQDN)
+                AuthZoneInfo zoneInfo = _dnsServer.AuthZoneManager.FindAuthZoneInfo(scope.DomainName);
                 if ((zoneInfo is not null) && ((zoneInfo.Type == AuthZoneType.Primary) || (zoneInfo.Type == AuthZoneType.Forwarder)))
                 {
                     //primary zone exists
