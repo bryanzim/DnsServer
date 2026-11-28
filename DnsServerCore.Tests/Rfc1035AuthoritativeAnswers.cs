@@ -143,6 +143,24 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task DsQueryBelowAnNsCutIsAReferral()
+        {
+            const string zone = "ds-referral.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "delegated." + zone, DnsResourceRecordType.NS, new DnsNSRecordData("ns1.example.net"));
+
+            DnsDatagram response = await _dns.QueryAsync("host.delegated." + zone, DnsResourceRecordType.DS);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.False(response.AuthoritativeAnswer, DnsTest.Describe(response));
+            Assert.Empty(response.Answer);
+
+            DnsResourceRecord ns = DnsTest.Find(response.Authority, DnsResourceRecordType.NS, "delegated." + zone);
+            Assert.NotNull(ns);
+            Assert.Equal("ns1.example.net", ((DnsNSRecordData)ns.RDATA).NameServer, ignoreCase: true);
+        }
+
+        [Fact]
         public async Task MissingNameBelowAnEmptyNonTerminalIsNxDomain()
         {
             const string zone = "below-ent.example";

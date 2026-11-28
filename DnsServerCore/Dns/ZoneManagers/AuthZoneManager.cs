@@ -1,4 +1,4 @@
-﻿/*
+/*
 Technitium DNS Server
 Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
@@ -4106,6 +4106,8 @@ namespace DnsServerCore.Dns.ZoneManagers
             else
             {
                 //zone found
+                bool atDelegationCut = (delegation is not null) && delegation.IsActive && (delegation.Name.Length > apexZone.Name.Length);
+
                 if (question.Type == DnsResourceRecordType.DS)
                 {
                     if (zone is ApexZone)
@@ -4118,8 +4120,13 @@ namespace DnsServerCore.Dns.ZoneManagers
                         if (request.DnssecOk)
                             dnssecOk = delegation.AuthoritativeZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned;
                     }
+                    else if (atDelegationCut && !zone.Name.Equals(delegation.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        //DS for a name below the cut is answered with a referral (RFC 4035 §3.1.4.1)
+                        return await GetReferralResponse(request, dnssecOk, delegation, apexZone, remoteIP, forwardedClient);
+                    }
                 }
-                else if ((delegation is not null) && delegation.IsActive && (delegation.Name.Length > apexZone.Name.Length))
+                else if (atDelegationCut)
                 {
                     //zone is delegation
                     return await GetReferralResponse(request, dnssecOk, delegation, apexZone, remoteIP, forwardedClient);
