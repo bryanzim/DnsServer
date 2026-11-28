@@ -212,7 +212,7 @@ namespace AdvancedForwarding
             for (int i = 0; i < forwarderRecords.Count; i++)
                 authority[i] = new DnsResourceRecord(qname, DnsResourceRecordType.FWD, DnsClass.IN, 0, forwarderRecords[i]);
 
-            return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, true, false, false, DnsResponseCode.NoError, request.Question, null, authority);
+            return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, true, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, authority);
         }
 
         #endregion

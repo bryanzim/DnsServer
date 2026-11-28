@@ -75,6 +75,20 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task NoDataEchoesTheCheckingDisabledBit()
+        {
+            SoaServer dns = new SoaServer(7200, 60);
+            NoData.App app = new NoData.App();
+            await app.InitializeAsync(dns, "");
+
+            DnsDatagram request = new DnsDatagram(8, false, DnsOpcode.StandardQuery, false, false, true, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("www.nodata.example", DnsResourceRecordType.A, DnsClass.IN)]);
+            DnsDatagram response = await app.ProcessRequestAsync(request, Endpoint(), DnsTransportProtocol.Udp, false, "nodata.example", "www.nodata.example", 30, "{ \"blockedTypes\": [ \"A\" ] }");
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+        }
+
+        [Fact]
         public async Task FilterAaaaNodataUsesTheNegativeSoaTtl()
         {
             FilterAaaaSoaServer dns = new FilterAaaaSoaServer(7200, 60);

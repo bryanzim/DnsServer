@@ -1,3 +1,5 @@
+using DnsServerCore.ApplicationCommon;
+using DnsServerCore.Dns;
 using DnsServerCore.Dns.Zones;
 using System.Net;
 using System.Threading.Tasks;
@@ -76,6 +78,28 @@ namespace DnsServerCore.Tests
 
             Assert.Equal(DnsResponseCode.Refused, response.RCODE);
             Assert.True(response.CheckingDisabled);
+        }
+
+        [Fact]
+        public async Task BlockedAnswerEchoesCheckingDisabled()
+        {
+            const string name = "ads.cd-block.example";
+            bool previous = _dns.Server.EnableBlocking;
+            _dns.Server.EnableBlocking = true;
+            _dns.Server.BlockedZoneManager.BlockZone(name);
+
+            try
+            {
+                DnsDatagram request = new DnsDatagram(5, false, DnsOpcode.StandardQuery, false, false, true, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)]);
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsServerResponseType.Blocked, response.Tag);
+                Assert.True(response.CheckingDisabled);
+            }
+            finally
+            {
+                _dns.Server.EnableBlocking = previous;
+            }
         }
     }
 }
