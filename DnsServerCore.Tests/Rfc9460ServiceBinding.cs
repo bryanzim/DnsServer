@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
@@ -10,8 +11,15 @@ namespace DnsServerCore.Tests
 {
     // RFC 9460: Service Binding and Parameter Specification via the DNS (SVCB and HTTPS)
     // https://www.rfc-editor.org/rfc/rfc9460
-    public sealed class Rfc9460ServiceBinding
+    public sealed class Rfc9460ServiceBinding : IClassFixture<DnsServerFixture>
     {
+        readonly DnsServerFixture _dns;
+
+        public Rfc9460ServiceBinding(DnsServerFixture dns)
+        {
+            _dns = dns;
+        }
+
         [Fact]
         public void ServiceModeWithAMissingMandatoryKeyCannotBeWritten()
         {
@@ -63,6 +71,55 @@ namespace DnsServerCore.Tests
                 record.WriteTo(stream);
                 Assert.True(stream.Length > 0);
             }
+        }
+
+        [Fact]
+        public async Task AliasModeChasesTheTargetIntoAdditional()
+        {
+            const string zone = "svcb-alias.example";
+            _dns.CreateZone(zone);
+            _dns.Set(zone, "alias." + zone, DnsResourceRecordType.SVCB, new DnsSVCBRecordData(0, "target." + zone, new Dictionary<DnsSvcParamKey, DnsSvcParamValue>()));
+            _dns.Set(zone, "target." + zone, DnsResourceRecordType.SVCB, new DnsSVCBRecordData(1, ".", new Dictionary<DnsSvcParamKey, DnsSvcParamValue>()));
+            _dns.Add(zone, "target." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.91")));
+
+            DnsDatagram response = await _dns.QueryAsync("alias." + zone, DnsResourceRecordType.SVCB);
+
+            Assert.True(response.RCODE == DnsResponseCode.NoError, DnsTest.Describe(response));
+            Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.SVCB, "alias." + zone));
+            Assert.NotNull(DnsTest.Find(response.Additional, DnsResourceRecordType.SVCB, "target." + zone));
+            Assert.NotNull(DnsTest.Find(response.Additional, DnsResourceRecordType.A, "target." + zone));
+        }
+
+        [Fact]
+        public async Task ServiceModeAttachesAddressHintsForTheTarget()
+        {
+            const string zone = "svcb-service.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone);
+            _dns.Set(zone, name, DnsResourceRecordType.SVCB, new DnsSVCBRecordData(1, "svc." + zone, new Dictionary<DnsSvcParamKey, DnsSvcParamValue>()));
+            _dns.Add(zone, "svc." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.92")));
+            _dns.Add(zone, "svc." + zone, DnsResourceRecordType.AAAA, new DnsAAAARecordData(IPAddress.Parse("2001:db8::92")));
+
+            DnsDatagram response = await _dns.QueryAsync(name, DnsResourceRecordType.SVCB);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.SVCB, name));
+            Assert.NotNull(DnsTest.Find(response.Additional, DnsResourceRecordType.A, "svc." + zone));
+            Assert.NotNull(DnsTest.Find(response.Additional, DnsResourceRecordType.AAAA, "svc." + zone));
+        }
+
+        [Fact]
+        public async Task AliasModeDotMeansTheServiceIsUnavailable()
+        {
+            const string zone = "svcb-dot.example";
+            _dns.CreateZone(zone);
+            _dns.Set(zone, zone, DnsResourceRecordType.HTTPS, new DnsSVCBRecordData(0, "", new Dictionary<DnsSvcParamKey, DnsSvcParamValue>()));
+
+            DnsDatagram response = await _dns.QueryAsync(zone, DnsResourceRecordType.HTTPS);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.HTTPS, zone));
+            Assert.True((response.Additional is null) || (response.Additional.Count == 0) || !DnsTest.ContainsType(response.Additional, DnsResourceRecordType.A));
         }
     }
 }

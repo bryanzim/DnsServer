@@ -4589,19 +4589,13 @@ namespace DnsServerCore.Dns.ZoneManagers
                     case DnsResourceRecordType.SVCB:
                     case DnsResourceRecordType.HTTPS:
                         DnsSVCBRecordData svcb = refRecord.RDATA as DnsSVCBRecordData;
-                        string targetName = svcb.TargetName;
+                        string targetName = EffectiveSvcbTargetName(svcb.TargetName, refRecord.Name, svcb.SvcPriority == 0);
 
                         if (svcb.SvcPriority == 0)
                         {
-                            //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [draft-ietf-dnsop-svcb-https-12]
-                            if ((targetName.Length == 0) || targetName.Equals(refRecord.Name, StringComparison.OrdinalIgnoreCase))
+                            //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [RFC 9460]
+                            if (targetName is null)
                                 break;
-                        }
-                        else
-                        {
-                            //For ServiceMode SVCB RRs, if TargetName has the value ".", then the owner name of this record MUST be used as the effective TargetName [draft-ietf-dnsop-svcb-https-12]
-                            if (targetName.Length == 0)
-                                targetName = refRecord.Name;
                         }
 
                         await ResolveAdditionalRecords(refRecord, targetName, dnssecOk, additionalRecords, remoteIP, forwardedClient);
@@ -4610,6 +4604,18 @@ namespace DnsServerCore.Dns.ZoneManagers
             }
 
             return additionalRecords;
+        }
+
+        //RFC 9460: TargetName "." is the root label. AliasMode treats it as unavailable; ServiceMode uses the owner name.
+        static string EffectiveSvcbTargetName(string targetName, string ownerName, bool aliasMode)
+        {
+            if ((targetName is null) || (targetName.Length == 0) || targetName.Equals(".", StringComparison.Ordinal))
+                return aliasMode ? null : ownerName;
+
+            if (aliasMode && targetName.Equals(ownerName, StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            return targetName;
         }
 
         private async Task ResolveAdditionalRecords(DnsResourceRecord refRecord, string domain, bool dnssecOk, List<DnsResourceRecord> additionalRecords, IPAddress remoteIP, IPAddress forwardedClient = null)
@@ -4634,13 +4640,13 @@ namespace DnsServerCore.Dns.ZoneManagers
                     {
                         additionalRecords.AddRange(records);
 
-                        string targetName = svcb.TargetName;
+                        string targetName = EffectiveSvcbTargetName(svcb.TargetName, records[0].Name, svcb.SvcPriority == 0);
 
                         if (svcb.SvcPriority == 0)
                         {
                             //Alias mode
-                            if ((targetName.Length == 0) || targetName.Equals(records[0].Name, StringComparison.OrdinalIgnoreCase))
-                                break; //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [draft-ietf-dnsop-svcb-https-12]
+                            if (targetName is null)
+                                break; //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [RFC 9460]
 
                             foreach (DnsResourceRecord additionalRecord in additionalRecords)
                             {
@@ -4655,8 +4661,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                         }
                         else
                         {
-                            //Service mode
-                            if (targetName.Length > 0)
+                            //Service mode — TargetName "." means the owner name (already applied above)
+                            if (!targetName.Equals(records[0].Name, StringComparison.OrdinalIgnoreCase))
                             {
                                 //continue to resolve A/AAAA for target name
                                 domain = targetName;
