@@ -107,13 +107,14 @@ namespace DnsServerCore.Tests
             DnsResourceRecord oldSoa = new DnsResourceRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns." + zone, "hostmaster." + zone, 41, 3600, 600, 86400, 60));
             DnsResourceRecord address = new DnsResourceRecord("www." + zone, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.44")));
 
-            DnsDatagram request = new DnsDatagram(7, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.IXFR, DnsClass.IN)], udpPayloadSize: 1232);
+            DnsDatagram request = new DnsDatagram(7, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.IXFR, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
             DnsDatagram oversized = new DnsDatagram(7, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError, request.Question, [currentSoa, oldSoa, address, currentSoa], udpPayloadSize: 1232);
 
             DnsDatagram truncated = DnsServer.CreateIxfrUdpOverflowResponse(request, oversized, 1232);
 
             Assert.False(truncated.Truncation);
             Assert.Equal(DnsResponseCode.NoError, truncated.RCODE);
+            Assert.True(truncated.DnssecOk);
             DnsResourceRecord answer = Assert.Single(truncated.Answer);
             Assert.Equal(DnsResourceRecordType.SOA, answer.Type);
             Assert.Equal(42u, ((DnsSOARecordData)answer.RDATA).Serial);
