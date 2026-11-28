@@ -624,7 +624,7 @@ namespace DnsServerCore.Dns.Zones
 
         internal virtual IReadOnlyList<DnsResourceRecord> SignRRSet(IReadOnlyList<DnsResourceRecord> records)
         {
-            throw new NotImplementedException();
+            throw new DnsServerException("DNSSEC signing is only supported for primary zone records.");
         }
 
         internal IReadOnlyList<DnsResourceRecord> GetUpdatedNSecRRSet(string nextDomainName, uint ttl)
