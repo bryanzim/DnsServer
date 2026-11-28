@@ -54,7 +54,7 @@ namespace DnsServerCore.Tests
 
             SetZoneCut(question, "example.com");
             Assert.Equal("www.example.com", GetMinimizedName(question));
-            Assert.Equal(DnsResourceRecordType.A, GetMinimizedType(question));
+            Assert.Equal(DnsResourceRecordType.TXT, GetMinimizedType(question));
         }
 
         [Fact]
@@ -123,6 +123,20 @@ namespace DnsServerCore.Tests
             SetZoneCut(ds, "");
             Assert.Equal("org", GetMinimizedName(ds));
             Assert.Equal(DnsResourceRecordType.DS, GetMinimizedType(ds));
+        }
+
+        [Fact]
+        public void FinalLabelUsesTheOriginalQtype()
+        {
+            DnsQuestionRecord mx = new DnsQuestionRecord("mail.example.org", DnsResourceRecordType.MX, DnsClass.IN);
+            SetZoneCut(mx, "example.org");
+            Assert.Equal("mail.example.org", GetMinimizedName(mx));
+            Assert.Equal(DnsResourceRecordType.MX, GetMinimizedType(mx));
+
+            DnsQuestionRecord txt = new DnsQuestionRecord("www.example.com", DnsResourceRecordType.TXT, DnsClass.IN);
+            SetZoneCut(txt, "example.com");
+            Assert.Equal("www.example.com", GetMinimizedName(txt));
+            Assert.Equal(DnsResourceRecordType.TXT, GetMinimizedType(txt));
         }
 
         static void SetZoneCut(DnsQuestionRecord question, string zoneCut)
