@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Threading.Tasks;
 using DnsServerCore.Dns;
@@ -101,6 +102,65 @@ namespace DnsServerCore.Tests
             DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
 
             Assert.Equal(DnsResponseCode.FormatError, response.RCODE);
+        }
+
+        [Fact]
+        public async Task MalformedCookieOnATsigRequestIsFormatError()
+        {
+            const string zone = "tsig-cookie.example";
+            const string keyName = "cookie-tsig.key";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.72")));
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                DnsDatagram unsigned = Query("www." + zone, new EDnsOption(EDnsOptionCode.COOKIE, new EDnsUnknownOptionData([1, 2, 3])));
+                DnsDatagram signed = unsigned.SignRequest(key, 300);
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(signed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.FormatError, response.RCODE);
+                Assert.False(response.IsSigned);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
+        }
+
+        [Fact]
+        public async Task BadCookieOnATsigRequestIsBadCookie()
+        {
+            const string zone = "tsig-bad-cookie.example";
+            const string keyName = "bad-cookie-tsig.key";
+            _dns.CreateZone(zone);
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                byte[] clientCookie = [41, 42, 43, 44, 45, 46, 47, 48];
+                byte[] bogusServer = new byte[20];
+                bogousFill(bogusServer);
+                DnsDatagram unsigned = Query(zone, CookieOption(Concat(clientCookie, bogusServer)));
+                DnsDatagram signed = unsigned.SignRequest(key, 300);
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(signed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.BADCOOKIE, response.RCODE);
+                Assert.False(response.IsSigned);
+                byte[] option = FindCookie(response);
+                Assert.NotNull(option);
+                Assert.Equal(clientCookie, option.AsSpan(0, 8).ToArray());
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
         }
 
         [Fact]
