@@ -1159,7 +1159,7 @@ namespace DnsServerCore.Dns.Trees
 
             if (zone.Name.StartsWith("*.", StringComparison.Ordinal) || zone.Name.Equals("*", StringComparison.Ordinal))
             {
-                //for wildcard case, we need to add the closest encloser and add proof of cover since validator wont be able to match qname hashed owner name to the NO DATA NSEC3 record
+                //RFC 5155 §7.2.6: closest encloser + cover of the next closer name (not the QNAME hash)
                 string closestEncloser = AuthZoneManager.GetParentZone(zone.Name);
                 if (closestEncloser is null)
                     closestEncloser = "";
@@ -1172,8 +1172,9 @@ namespace DnsServerCore.Dns.Trees
                     nsec3Records = new List<DnsResourceRecord>(4);
                     nsec3Records.AddRange(FindNSec3ProofOfNonExistenceNoData(nsec3ZoneClosestEncloser));
 
-                    string qnameHashedOwnerName = nsec3Param.ComputeHashedOwnerNameBase32HexString(domain) + (apexZone.Name.Length > 0 ? "." + apexZone.Name : "");
-                    NSec3AddProofOfCoverFor(qnameHashedOwnerName, apexZone.Name, nsec3Records);
+                    string nextCloserName = DnsNSEC3RecordData.GetNextCloserName(domain, closestEncloser);
+                    string nextCloserHashedOwnerName = nsec3Param.ComputeHashedOwnerNameBase32HexString(nextCloserName) + (apexZone.Name.Length > 0 ? "." + apexZone.Name : "");
+                    NSec3AddProofOfCoverFor(nextCloserHashedOwnerName, apexZone.Name, nsec3Records);
                 }
             }
 
