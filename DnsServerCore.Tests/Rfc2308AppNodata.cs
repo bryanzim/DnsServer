@@ -75,6 +75,23 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task FilterAaaaNodataUsesTheNegativeSoaTtl()
+        {
+            FilterAaaaSoaServer dns = new FilterAaaaSoaServer(7200, 60);
+            FilterAaaa.App app = new FilterAaaa.App();
+            await app.InitializeAsync(dns, "{ \"enableFilterAaaa\": true, \"defaultTtl\": 30, \"bypassLocalZones\": false, \"bypassNetworks\": [], \"bypassDomains\": [], \"filterDomains\": [] }");
+
+            DnsDatagram request = Question("www.nodata.example", DnsResourceRecordType.AAAA);
+            DnsDatagram response = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, true, true, false, false, DnsResponseCode.NoError, request.Question, [new DnsResourceRecord("www.nodata.example", DnsResourceRecordType.AAAA, DnsClass.IN, 300, new DnsAAAARecordData(IPAddress.Parse("2001:db8::1")))]);
+            DnsDatagram filtered = await app.PostProcessAsync(request, Endpoint(), DnsTransportProtocol.Udp, response);
+
+            Assert.NotNull(filtered);
+            Assert.Equal(DnsResponseCode.NoError, filtered.RCODE);
+            Assert.True((filtered.Answer is null) || (filtered.Answer.Count == 0) || !DnsTest.ContainsType(filtered.Answer, DnsResourceRecordType.AAAA));
+            Assert.Equal(60u, DnsTest.Find(filtered.Authority, DnsResourceRecordType.SOA, "nodata.example").TTL);
+        }
+
+        [Fact]
         public async Task BlockListNodataUsesTheNegativeSoaTtl()
         {
             string folder = Path.Combine(Path.GetTempPath(), "dnsbl-nodata-" + Guid.NewGuid().ToString("n"));
@@ -125,7 +142,7 @@ namespace DnsServerCore.Tests
             return new IPEndPoint(IPAddress.Loopback, 1);
         }
 
-        sealed class SoaServer : IDnsServer
+        class SoaServer : IDnsServer
         {
             readonly DnsResourceRecord _soa;
 
@@ -134,17 +151,17 @@ namespace DnsServerCore.Tests
                 _soa = new DnsResourceRecord("nodata.example", DnsResourceRecordType.SOA, DnsClass.IN, ttl, new DnsSOARecordData("ns.nodata.example", "hostmaster.nodata.example", 1, 3600, 600, 86400, minimum));
             }
 
-            public Task<DnsDatagram> DirectQueryAsync(DnsQuestionRecord question, int timeout = 4000, CancellationToken cancellationToken = default)
+            public virtual Task<DnsDatagram> DirectQueryAsync(DnsQuestionRecord question, int timeout = 4000, CancellationToken cancellationToken = default)
             {
                 return Task.FromResult(new DnsDatagram(0, true, DnsOpcode.StandardQuery, true, false, false, true, false, false, DnsResponseCode.NoError, [question], [_soa]));
             }
 
-            public Task<DnsDatagram> DirectQueryAsync(DnsDatagram request, int timeout = 4000, CancellationToken cancellationToken = default)
+            public virtual Task<DnsDatagram> DirectQueryAsync(DnsDatagram request, int timeout = 4000, CancellationToken cancellationToken = default)
             {
                 throw new NotSupportedException();
             }
 
-            public Task<DnsDatagram> DirectQueryAsync(DnsDatagram request, IPEndPoint remoteEP, int timeout = 4000, CancellationToken cancellationToken = default)
+            public virtual Task<DnsDatagram> DirectQueryAsync(DnsDatagram request, IPEndPoint remoteEP, int timeout = 4000, CancellationToken cancellationToken = default)
             {
                 throw new NotSupportedException();
             }
@@ -190,6 +207,29 @@ namespace DnsServerCore.Tests
 
             public ushort UdpPayloadSize
             { get { return 1232; } }
+        }
+
+        sealed class FilterAaaaSoaServer : SoaServer
+        {
+            public FilterAaaaSoaServer(uint ttl, uint minimum)
+                : base(ttl, minimum)
+            { }
+
+            public override Task<DnsDatagram> DirectQueryAsync(DnsDatagram request, IPEndPoint remoteEP, int timeout = 4000, CancellationToken cancellationToken = default)
+            {
+                return DirectQueryAsync(request.Question[0], timeout, cancellationToken);
+            }
+
+            public override Task<DnsDatagram> DirectQueryAsync(DnsQuestionRecord question, int timeout = 4000, CancellationToken cancellationToken = default)
+            {
+                if (question.Type == DnsResourceRecordType.A)
+                {
+                    DnsResourceRecord answer = new DnsResourceRecord(question.Name, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.50")));
+                    return Task.FromResult(new DnsDatagram(0, true, DnsOpcode.StandardQuery, true, false, false, true, false, false, DnsResponseCode.NoError, [question], [answer]));
+                }
+
+                return base.DirectQueryAsync(question, timeout, cancellationToken);
+            }
         }
     }
 }

@@ -244,9 +244,9 @@ namespace FilterAaaa
                     DnsResourceRecord[] authority;
 
                     if (soaRecord is not null)
-                        authority = [new DnsResourceRecord(soaRecord.Name, DnsResourceRecordType.SOA, DnsClass.IN, _defaultTtl, soaRecord.RDATA)];
+                        authority = [NegativeCache.WithNegativeCacheTtl([soaRecord])[0]];
                     else
-                        authority = [new DnsResourceRecord(qname, DnsResourceRecordType.SOA, DnsClass.IN, _defaultTtl, new DnsSOARecordData(_dnsServer.ServerDomain, _dnsServer.ResponsiblePerson.Address, 1, 3600, 900, 86400, _defaultTtl))];
+                        authority = [NegativeCache.WithNegativeCacheTtl([new DnsResourceRecord(qname, DnsResourceRecordType.SOA, DnsClass.IN, _defaultTtl, new DnsSOARecordData(_dnsServer.ServerDomain, _dnsServer.ResponsiblePerson.Address, 1, 3600, 900, 86400, _defaultTtl))])[0]];
 
                     return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, false, response.RecursionDesired, response.RecursionAvailable, false, false, DnsResponseCode.NoError, response.Question, answer, authority) { Tag = response.Tag };
                 }
