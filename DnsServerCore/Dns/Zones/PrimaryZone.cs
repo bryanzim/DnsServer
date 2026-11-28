@@ -1885,6 +1885,7 @@ namespace DnsServerCore.Dns.Zones
                                 case DnssecPrivateKeyState.Published:
                                 case DnssecPrivateKeyState.Ready:
                                 case DnssecPrivateKeyState.Active:
+                                case DnssecPrivateKeyState.Retired: //keep signing DNSKEY until the old DS expires at validators (RFC 6781 §4.1.2)
                                 case DnssecPrivateKeyState.Revoked:
                                     rrsigRecords.Add(privateKey.SignRRSet(_name, records, DNSSEC_SIGNATURE_INCEPTION_OFFSET, signatureValidityPeriod));
                                     break;
