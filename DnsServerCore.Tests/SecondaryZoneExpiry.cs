@@ -36,7 +36,7 @@ namespace DnsServerCore.Tests
 
             DnsDatagram response = await _dns.QueryAsync(zone, DnsResourceRecordType.SOA);
             Assert.False(response.AuthoritativeAnswer, DnsTest.Describe(response));
-            Assert.NotEqual(DnsResponseCode.NoError, response.RCODE);
+            Assert.Equal(DnsResponseCode.Refused, response.RCODE);
         }
     }
 }
