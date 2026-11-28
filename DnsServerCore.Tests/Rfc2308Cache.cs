@@ -87,6 +87,26 @@ namespace DnsServerCore.Tests
             Assert.Equal(DnsResponseCode.ServerFailure, cached.RCODE);
         }
 
+        [Fact]
+        public async Task ExpiredFailureCacheIsNotServedStale()
+        {
+            const string name = "broken.stale-failure.example";
+            _dns.Server.CacheZoneManager.ServeStaleTtl = 3600;
+            _dns.Server.CacheZoneManager.CacheResponse(Response(name, DnsResourceRecordType.A, DnsResponseCode.ServerFailure, null, null));
+
+            List<DnsResourceRecord> stored = new List<DnsResourceRecord>();
+            _dns.Server.CacheZoneManager.ListAllRecords(name, stored);
+            Assert.NotEmpty(stored);
+
+            foreach (DnsResourceRecord record in stored)
+                record.ResetExpiry(0);
+
+            await Task.Delay(100);
+
+            Assert.Null(_dns.Server.CacheZoneManager.Query(Question(name, DnsResourceRecordType.A), false));
+            Assert.Null(_dns.Server.CacheZoneManager.Query(Question(name, DnsResourceRecordType.A), true));
+        }
+
         static DnsDatagram Question(string name, DnsResourceRecordType type)
         {
             return new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, type, DnsClass.IN)]);
