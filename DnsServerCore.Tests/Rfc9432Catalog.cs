@@ -194,6 +194,68 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task IxfrZoneResetUpdatesTheMemberUniqueLabel()
+        {
+            const string catalog = "ixfr-reset.catalog.example";
+            const string member = "ixfr-reset-member.example";
+            const string oldDomain = "old.zones." + catalog;
+            const string newDomain = "new.zones." + catalog;
+
+            AuthZoneInfo info = _dns.Server.AuthZoneManager.CreateSecondaryCatalogZone(catalog, [new NameServerAddress(IPAddress.Loopback)]);
+            SecondaryCatalogZone secondary = Assert.IsType<SecondaryCatalogZone>(info.ApexZone);
+
+            DnsResourceRecord soa = new DnsResourceRecord(catalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 1, 900, 300, 604800, 900));
+            DnsResourceRecord ns = new DnsResourceRecord(catalog, DnsResourceRecordType.NS, DnsClass.IN, 900, new DnsNSRecordData("ns.example"));
+            DnsResourceRecord version = new DnsResourceRecord("version." + catalog, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData("2"));
+            _dns.Server.AuthZoneManager.SyncZoneTransferRecords(catalog, [soa, ns, version, soa]);
+
+            AuthZoneInfo memberInfo = _dns.CreateZone(member);
+            memberInfo.ApexZone.CatalogZoneName = catalog;
+            secondary.ReplaceMembersIndexForTests(new Dictionary<string, string> { [member] = oldDomain });
+
+            DnsResourceRecord soaOld = new DnsResourceRecord(catalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 1, 900, 300, 604800, 900));
+            DnsResourceRecord soaNew = new DnsResourceRecord(catalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 2, 900, 300, 604800, 900));
+            DnsResourceRecord deletePtr = new DnsResourceRecord(oldDomain, DnsResourceRecordType.PTR, DnsClass.IN, 0, new DnsPTRRecordData(member));
+            DnsResourceRecord addPtr = new DnsResourceRecord(newDomain, DnsResourceRecordType.PTR, DnsClass.IN, 0, new DnsPTRRecordData(member));
+
+            await secondary.ApplyCatalogAfterIncrementalTransferAsync([soaOld, deletePtr, soaNew, addPtr]);
+
+            Assert.Contains(member, secondary.GetAllMemberZoneNames());
+            Assert.Equal(catalog, memberInfo.ApexZone.CatalogZoneName, ignoreCase: true);
+            Assert.NotNull(_dns.Server.AuthZoneManager.GetApexZone(member));
+        }
+
+        [Fact]
+        public async Task IxfrDeleteOfANonIndexedDuplicatePtrKeepsTheMember()
+        {
+            const string catalog = "ixfr-dup.catalog.example";
+            const string member = "ixfr-dup-member.example";
+            const string indexedDomain = "keep.zones." + catalog;
+            const string duplicateDomain = "dup.zones." + catalog;
+
+            AuthZoneInfo info = _dns.Server.AuthZoneManager.CreateSecondaryCatalogZone(catalog, [new NameServerAddress(IPAddress.Loopback)]);
+            SecondaryCatalogZone secondary = Assert.IsType<SecondaryCatalogZone>(info.ApexZone);
+
+            DnsResourceRecord soa = new DnsResourceRecord(catalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 1, 900, 300, 604800, 900));
+            DnsResourceRecord ns = new DnsResourceRecord(catalog, DnsResourceRecordType.NS, DnsClass.IN, 900, new DnsNSRecordData("ns.example"));
+            DnsResourceRecord version = new DnsResourceRecord("version." + catalog, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData("2"));
+            _dns.Server.AuthZoneManager.SyncZoneTransferRecords(catalog, [soa, ns, version, soa]);
+
+            AuthZoneInfo memberInfo = _dns.CreateZone(member);
+            memberInfo.ApexZone.CatalogZoneName = catalog;
+            secondary.ReplaceMembersIndexForTests(new Dictionary<string, string> { [member] = indexedDomain });
+
+            DnsResourceRecord soaOld = new DnsResourceRecord(catalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 1, 900, 300, 604800, 900));
+            DnsResourceRecord soaNew = new DnsResourceRecord(catalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 2, 900, 300, 604800, 900));
+            DnsResourceRecord deleteDup = new DnsResourceRecord(duplicateDomain, DnsResourceRecordType.PTR, DnsClass.IN, 0, new DnsPTRRecordData(member));
+
+            await secondary.ApplyCatalogAfterIncrementalTransferAsync([soaOld, deleteDup, soaNew]);
+
+            Assert.Contains(member, secondary.GetAllMemberZoneNames());
+            Assert.Equal(catalog, memberInfo.ApexZone.CatalogZoneName, ignoreCase: true);
+        }
+
+        [Fact]
         public async Task SecondaryCatalogInheritsAllowQueryFromTheMemberGroup()
         {
             const string catalog = "group-inherit.catalog.example";

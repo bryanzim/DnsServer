@@ -263,7 +263,9 @@ namespace DnsServerCore.Dns.Zones
                                     if (membersToAdd.ContainsKey(memberZoneName))
                                         break;
 
-                                    if (_membersIndex.TryGetValue(memberZoneName, out string existingMemberZoneDomain) && !existingMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase))
+                                    //RFC 9432 §5.6 zone reset: delete of the old unique label + add of the new one
+                                    //must reprovision; do not skip the add merely because the index still has the old label
+                                    if (_membersIndex.TryGetValue(memberZoneName, out string existingMemberZoneDomain) && !existingMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase) && !membersToRemove.ContainsKey(memberZoneName))
                                         break;
 
                                     membersToRemove.Remove(memberZoneName);
@@ -272,6 +274,12 @@ namespace DnsServerCore.Dns.Zones
                                 }
                                 else
                                 {
+                                    string memberZoneDomain = subdomain + "." + _name;
+
+                                    //ignore deletes of a non-indexed duplicate PTR while the indexed label still lists the member
+                                    if (_membersIndex.TryGetValue(memberZoneName, out string indexedMemberZoneDomain) && !indexedMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase))
+                                        break;
+
                                     membersToAdd.Remove(memberZoneName);
                                     membersToUpdate.Remove(memberZoneName);
                                     membersToRemove[memberZoneName] = null;
@@ -823,6 +831,11 @@ namespace DnsServerCore.Dns.Zones
         internal Task ApplyCatalogAfterZoneTransferAsync()
         {
             return FinalizeZoneTransferAsync();
+        }
+
+        internal Task ApplyCatalogAfterIncrementalTransferAsync(IReadOnlyList<DnsResourceRecord> historyRecords)
+        {
+            return FinalizeIncrementalZoneTransferAsync(historyRecords);
         }
 
         internal void ReplaceMembersIndexForTests(IReadOnlyDictionary<string, string> members)
