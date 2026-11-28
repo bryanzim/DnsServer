@@ -30,6 +30,7 @@ namespace DnsServerCore.Dns.Zones
         #region variables
 
         bool _disabled;
+        readonly object _writeLock = new object();
 
         #endregion
 
@@ -152,46 +153,50 @@ namespace DnsServerCore.Dns.Zones
 
         internal bool TrySetRecords(DnsResourceRecordType type, IReadOnlyList<DnsResourceRecord> records, out IReadOnlyList<DnsResourceRecord> deletedRecords)
         {
-            switch (type)
+            //CNAME exclusivity check + mutate must be atomic (RFC 1034)
+            lock (_writeLock)
             {
-                case DnsResourceRecordType.CNAME:
-                    foreach (DnsResourceRecordType existingType in _entries.Keys)
-                    {
-                        switch (existingType)
+                switch (type)
+                {
+                    case DnsResourceRecordType.CNAME:
+                        foreach (DnsResourceRecordType existingType in _entries.Keys)
                         {
-                            case DnsResourceRecordType.CNAME:
-                            case DnsResourceRecordType.RRSIG:
-                            case DnsResourceRecordType.NSEC:
-                                break;
+                            switch (existingType)
+                            {
+                                case DnsResourceRecordType.CNAME:
+                                case DnsResourceRecordType.RRSIG:
+                                case DnsResourceRecordType.NSEC:
+                                    break;
 
-                            default:
-                                throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+                                default:
+                                    throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+                            }
                         }
-                    }
 
-                    break;
+                        break;
 
-                case DnsResourceRecordType.NSEC:
-                case DnsResourceRecordType.RRSIG:
-                    break; //ignore
+                    case DnsResourceRecordType.NSEC:
+                    case DnsResourceRecordType.RRSIG:
+                        break; //ignore
 
-                default:
-                    if (_entries.ContainsKey(DnsResourceRecordType.CNAME))
-                        throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+                    default:
+                        if (_entries.ContainsKey(DnsResourceRecordType.CNAME))
+                            throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
 
-                    RejectDnameBesideNameServer(type);
-                    break;
-            }
+                        RejectDnameBesideNameServer(type);
+                        break;
+                }
 
-            if (_entries.TryGetValue(type, out IReadOnlyList<DnsResourceRecord> existingRecords))
-            {
-                deletedRecords = existingRecords;
-                return _entries.TryUpdate(type, records, existingRecords);
-            }
-            else
-            {
-                deletedRecords = Array.Empty<DnsResourceRecord>();
-                return _entries.TryAdd(type, records);
+                if (_entries.TryGetValue(type, out IReadOnlyList<DnsResourceRecord> existingRecords))
+                {
+                    deletedRecords = existingRecords;
+                    return _entries.TryUpdate(type, records, existingRecords);
+                }
+                else
+                {
+                    deletedRecords = Array.Empty<DnsResourceRecord>();
+                    return _entries.TryAdd(type, records);
+                }
             }
         }
 

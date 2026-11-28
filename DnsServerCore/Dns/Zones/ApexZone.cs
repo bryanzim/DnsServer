@@ -89,6 +89,7 @@ namespace DnsServerCore.Dns.Zones
         readonly List<DnsResourceRecord> _zoneHistory; //for IXFR support
 
         //RFC 2136: defer SOA serial / IXFR history / NOTIFY until the whole Update section succeeds
+        readonly SemaphoreSlim _updateGate = new SemaphoreSlim(1, 1);
         int _atomicUpdateDepth;
         bool _atomicUpdatePending;
         List<DnsResourceRecord> _atomicDeletedRecords;
@@ -499,6 +500,16 @@ namespace DnsServerCore.Dns.Zones
 
                 _notifyFailed.Remove(allowedIPAddress.ToString());
             }
+        }
+
+        internal Task EnterUpdateAsync()
+        {
+            return _updateGate.WaitAsync();
+        }
+
+        internal void ExitUpdate()
+        {
+            _updateGate.Release();
         }
 
         internal void BeginAtomicUpdate()

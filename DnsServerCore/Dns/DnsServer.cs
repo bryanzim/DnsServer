@@ -3446,6 +3446,10 @@ namespace DnsServerCore.Dns
                         if (!await IsUpdatePermittedAsync())
                             return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
+                        //serialize zone UPDATEs so atomic serial/NOTIFY depth cannot interleave
+                        await zoneInfo.ApexZone.EnterUpdateAsync();
+                        try
+                        {
                         //process prerequisite section
                         {
                             Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> temp = new Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>>();
@@ -3865,6 +3869,11 @@ namespace DnsServerCore.Dns
 
                         //NOERROR
                         return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                        }
+                        finally
+                        {
+                            zoneInfo.ApexZone.ExitUpdate();
+                        }
                     }
 
                 case AuthZoneType.Secondary:
