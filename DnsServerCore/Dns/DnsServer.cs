@@ -3616,6 +3616,15 @@ namespace DnsServerCore.Dns
                                 }
                             }
 
+                            DnsDatagram FailUpdate(DnsResponseCode rcode)
+                            {
+                                RevertOriginalRRSets();
+                                zoneInfo.ApexZone.AbortAtomicUpdate();
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, rcode, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                            }
+
+                            zoneInfo.ApexZone.BeginAtomicUpdate();
+
                             try
                             {
                                 foreach (DnsResourceRecord uRecord in request.Authority)
@@ -3628,8 +3637,7 @@ namespace DnsServerCore.Dns
                                             if (_authZoneManager.EnabledNameExists(zoneInfo.Name, uRecord.Name) && (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count == 0))
                                             {
                                                 //current name exists and has non-CNAME records so cannot add CNAME record
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             IReadOnlyList<DnsResourceRecord> existingRRSet = _authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, uRecord.Type);
@@ -3645,15 +3653,13 @@ namespace DnsServerCore.Dns
                                         {
                                             if (!uRecord.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase) && (_authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.NS).Count > 0))
                                             {
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             if (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
                                             {
                                                 //CNAME exclusivity also covers DNAME (RFC 6672 section 2.3 / RFC 2136 YXRRSet)
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             IReadOnlyList<DnsResourceRecord> existingRRSet = _authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, uRecord.Type);
@@ -3687,14 +3693,12 @@ namespace DnsServerCore.Dns
                                             if (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
                                             {
                                                 //current name contains CNAME so cannot add non-CNAME record
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             if ((uRecord.Type == DnsResourceRecordType.NS) && !uRecord.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase) && (_authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.DNAME).Count > 0))
                                             {
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             IReadOnlyList<DnsResourceRecord> existingRRSet = _authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, uRecord.Type);
@@ -3810,11 +3814,14 @@ namespace DnsServerCore.Dns
                             }
                             catch
                             {
-                                //revert
+                                //revert without advancing SOA (still inside atomic update)
                                 RevertOriginalRRSets();
+                                zoneInfo.ApexZone.AbortAtomicUpdate();
 
                                 throw;
                             }
+
+                            zoneInfo.ApexZone.CommitAtomicUpdate();
                         }
 
                         _authZoneManager.SaveZoneFile(zoneInfo.Name);

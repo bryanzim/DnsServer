@@ -88,6 +88,12 @@ namespace DnsServerCore.Dns.Zones
         IReadOnlySet<string> _zoneTransferTsigKeyNames;
         readonly List<DnsResourceRecord> _zoneHistory; //for IXFR support
 
+        //RFC 2136: defer SOA serial / IXFR history / NOTIFY until the whole Update section succeeds
+        int _atomicUpdateDepth;
+        bool _atomicUpdatePending;
+        List<DnsResourceRecord> _atomicDeletedRecords;
+        List<DnsResourceRecord> _atomicAddedRecords;
+
         AuthZoneNotify _notify;
         IReadOnlyCollection<IPAddress> _notifyNameServers;
         IReadOnlyCollection<IPAddress> _notifySecondaryCatalogNameServers;
@@ -482,8 +488,54 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
+        internal void BeginAtomicUpdate()
+        {
+            if (++_atomicUpdateDepth == 1)
+            {
+                _atomicUpdatePending = false;
+                _atomicDeletedRecords = new List<DnsResourceRecord>();
+                _atomicAddedRecords = new List<DnsResourceRecord>();
+            }
+        }
+
+        internal void CommitAtomicUpdate()
+        {
+            if (_atomicUpdateDepth <= 0)
+                throw new InvalidOperationException();
+
+            if (--_atomicUpdateDepth > 0)
+                return;
+
+            bool pending = _atomicUpdatePending;
+            List<DnsResourceRecord> deleted = _atomicDeletedRecords;
+            List<DnsResourceRecord> added = _atomicAddedRecords;
+            _atomicDeletedRecords = null;
+            _atomicAddedRecords = null;
+            _atomicUpdatePending = false;
+
+            if (pending)
+            {
+                CommitAndIncrementSerial(
+                    (deleted is not null) && (deleted.Count > 0) ? deleted : null,
+                    (added is not null) && (added.Count > 0) ? added : null);
+                TriggerNotify();
+            }
+        }
+
+        //Discard deferred serial/NOTIFY after restoring zone data. Mutations during restore stay deferred then drop.
+        internal void AbortAtomicUpdate()
+        {
+            _atomicUpdateDepth = 0;
+            _atomicUpdatePending = false;
+            _atomicDeletedRecords = null;
+            _atomicAddedRecords = null;
+        }
+
         public void TriggerNotify()
         {
+            if (_atomicUpdateDepth > 0)
+                return; //NOTIFY once when CommitAtomicUpdate finishes
+
             if (Disabled)
                 return;
 
@@ -706,6 +758,39 @@ namespace DnsServerCore.Dns.Zones
 
         internal virtual void CommitAndIncrementSerial(IReadOnlyList<DnsResourceRecord> deletedRecords = null, IReadOnlyList<DnsResourceRecord> addedRecords = null)
         {
+            if (_atomicUpdateDepth > 0)
+            {
+                //accumulate history until CommitAtomicUpdate; do not bump SOA yet
+                _atomicUpdatePending = true;
+
+                if (deletedRecords is not null)
+                    _atomicDeletedRecords.AddRange(deletedRecords);
+
+                if (addedRecords is not null)
+                {
+                    _atomicAddedRecords.AddRange(addedRecords);
+
+                    uint minExpiryTtl = 0u;
+
+                    foreach (DnsResourceRecord addedRecord in addedRecords)
+                    {
+                        uint expiryTtl = addedRecord.GetAuthGenericRecordInfo().ExpiryTtl;
+                        if (expiryTtl > 0u)
+                        {
+                            if (minExpiryTtl == 0u)
+                                minExpiryTtl = expiryTtl;
+                            else
+                                minExpiryTtl = Math.Min(minExpiryTtl, expiryTtl);
+                        }
+                    }
+
+                    if (minExpiryTtl > 0u)
+                        StartRecordExpiryTimer(minExpiryTtl);
+                }
+
+                return;
+            }
+
             _lastModified = DateTime.UtcNow;
 
             if (addedRecords is not null)

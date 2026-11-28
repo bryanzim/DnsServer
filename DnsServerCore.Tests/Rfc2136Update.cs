@@ -241,15 +241,63 @@ namespace DnsServerCore.Tests
             Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(zone, name, DnsResourceRecordType.DNAME));
         }
 
-        static DnsDatagram Update(string zone, DnsResourceRecord prerequisite, DnsResourceRecord update)
+        [Fact]
+        public async Task MultiRrUpdateBumpsSoaSerialOnce()
         {
-            // RDLENGTH is filled in when the record is written. The update checks read that length.
-            return DnsTest.RoundTrip(Message(zone, prerequisite, update));
+            const string zone = "atomic-serial.example";
+            _dns.CreateZone(zone).Update = AuthZoneUpdate.Allow;
+            uint before = Serial(zone);
+
+            DnsDatagram response = await _dns.QueryAsync(Update(zone, null, [
+                AddA("a." + zone, "192.0.2.40"),
+                AddA("b." + zone, "192.0.2.41")
+            ]));
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.Equal(before + 1u, Serial(zone));
+            Assert.NotEmpty(_dns.Server.AuthZoneManager.GetRecords(zone, "a." + zone, DnsResourceRecordType.A));
+            Assert.NotEmpty(_dns.Server.AuthZoneManager.GetRecords(zone, "b." + zone, DnsResourceRecordType.A));
         }
 
-        static DnsDatagram Message(string zone, DnsResourceRecord prerequisite, DnsResourceRecord update)
+        [Fact]
+        public async Task FailedMultiRrUpdateLeavesSerialAndPartialAddsUnchanged()
         {
-            return new DnsDatagram(1, false, DnsOpcode.Update, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)], prerequisite is null ? null : [prerequisite], [update]);
+            const string zone = "atomic-revert.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone).Update = AuthZoneUpdate.Allow;
+            _dns.Add(zone, name, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.42")));
+            uint before = Serial(zone);
+
+            DnsResourceRecord aaaa = DnsTest.Record(name, DnsResourceRecordType.AAAA, DnsClass.IN, 300, new DnsAAAARecordData(IPAddress.Parse("2001:db8::42")));
+            DnsResourceRecord cname = DnsTest.Record(name, DnsResourceRecordType.CNAME, DnsClass.IN, 300, new DnsCNAMERecordData("other.example"));
+            DnsDatagram response = await _dns.QueryAsync(Update(zone, null, [aaaa, cname]));
+
+            Assert.Equal(DnsResponseCode.YXRRSet, response.RCODE);
+            Assert.Equal(before, Serial(zone));
+            Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(zone, name, DnsResourceRecordType.AAAA));
+            Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(zone, name, DnsResourceRecordType.CNAME));
+            Assert.Single(_dns.Server.AuthZoneManager.GetRecords(zone, name, DnsResourceRecordType.A));
+        }
+
+        uint Serial(string zone)
+        {
+            return ((DnsSOARecordData)_dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0].RDATA).Serial;
+        }
+
+        static DnsDatagram Update(string zone, DnsResourceRecord prerequisite, DnsResourceRecord update)
+        {
+            return Update(zone, prerequisite, [update]);
+        }
+
+        static DnsDatagram Update(string zone, DnsResourceRecord prerequisite, DnsResourceRecord[] updates)
+        {
+            // RDLENGTH is filled in when the record is written. The update checks read that length.
+            return DnsTest.RoundTrip(Message(zone, prerequisite, updates));
+        }
+
+        static DnsDatagram Message(string zone, DnsResourceRecord prerequisite, DnsResourceRecord[] updates)
+        {
+            return new DnsDatagram(1, false, DnsOpcode.Update, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)], prerequisite is null ? null : [prerequisite], updates);
         }
 
         static DnsResourceRecord AddA(string name, string address)
