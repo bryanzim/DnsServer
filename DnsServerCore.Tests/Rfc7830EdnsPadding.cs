@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Threading.Tasks;
@@ -74,6 +76,56 @@ namespace DnsServerCore.Tests
 
             Assert.NotNull(response.EDNS);
             Assert.DoesNotContain(response.EDNS.Options, option => option.Code == EDnsOptionCode.PADDING);
+        }
+
+        [Fact]
+        public void PaddingLengthAccountsForTsigTrailer()
+        {
+            Assert.Equal(0, DnsServerCore.Dns.DnsServer.GetEdnsPaddingLength(400, reservedTrailerBytes: 64));
+            Assert.Equal(467, DnsServerCore.Dns.DnsServer.GetEdnsPaddingLength(401, reservedTrailerBytes: 64));
+        }
+
+        [Fact]
+        public async Task PaddedTlsTsigResponseStaysAlignedAfterSigning()
+        {
+            const string zone = "pad-tsig.example";
+            const string keyName = "pad-tsig-key.example";
+            _dns.CreateZone(zone);
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                DnsDatagram unsigned = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)], udpPayloadSize: 1232, options: [new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[8]))]);
+                DnsDatagram signed;
+                using (MemoryStream write = new MemoryStream())
+                {
+                    unsigned.SignRequest(key, 300).WriteTo(write);
+                    write.Position = 0;
+                    signed = DnsDatagram.ReadFrom(write);
+                }
+
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(signed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tls, true);
+
+                Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                Assert.True(response.IsSigned);
+                Assert.Contains(response.EDNS.Options, option => option.Code == EDnsOptionCode.PADDING);
+
+                int size;
+                using (MemoryStream stream = new MemoryStream())
+                {
+                    response.WriteTo(stream);
+                    size = (int)stream.Length;
+                }
+
+                Assert.Equal(0, size % DnsServerCore.Dns.DnsServer.EdnsResponsePaddingBlockSize);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
         }
     }
 }

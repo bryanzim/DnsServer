@@ -2255,21 +2255,46 @@ namespace DnsServerCore.Dns
             return false;
         }
 
-        //messageSize is the on-the-wire size before the Padding option is added
-        internal static int GetEdnsPaddingLength(int messageSize, int blockSize = EdnsResponsePaddingBlockSize)
+        //messageSize is the on-the-wire size before the Padding option is added;
+        //reservedTrailerBytes covers bytes appended after OPT (e.g. TSIG) so the final message aligns
+        internal static int GetEdnsPaddingLength(int messageSize, int blockSize = EdnsResponsePaddingBlockSize, int reservedTrailerBytes = 0)
         {
             if (blockSize <= 4)
                 throw new ArgumentOutOfRangeException(nameof(blockSize));
 
+            if (reservedTrailerBytes < 0)
+                throw new ArgumentOutOfRangeException(nameof(reservedTrailerBytes));
+
             const int optionHeader = 4;
-            int remainder = (messageSize + optionHeader) % blockSize;
+            int remainder = (messageSize + optionHeader + reservedTrailerBytes) % blockSize;
             if (remainder == 0)
                 return 0;
 
             return blockSize - remainder;
         }
 
-        internal static DnsDatagram EnsureEdnsResponsePadding(DnsDatagram response, int blockSize = EdnsResponsePaddingBlockSize)
+        //RFC 8945: TSIG is last in Additional; measure the on-wire trailer so padding-then-sign still aligns (RFC 7830)
+        internal static int MeasureTsigResponseTrailerLength(DnsDatagram unsignedResponse, DnsDatagram signedRequest, IReadOnlyDictionary<string, TsigKey> tsigKeys)
+        {
+            int unsignedSize;
+            using (MemoryStream stream = new MemoryStream())
+            {
+                unsignedResponse.WriteTo(stream);
+                unsignedSize = (int)stream.Length;
+            }
+
+            DnsDatagram signedProbe = unsignedResponse.SignResponse(signedRequest, tsigKeys);
+            int signedSize;
+            using (MemoryStream stream = new MemoryStream())
+            {
+                signedProbe.WriteTo(stream);
+                signedSize = (int)stream.Length;
+            }
+
+            return Math.Max(0, signedSize - unsignedSize);
+        }
+
+        internal static DnsDatagram EnsureEdnsResponsePadding(DnsDatagram response, int blockSize = EdnsResponsePaddingBlockSize, int reservedTrailerBytes = 0)
         {
             if (response.EDNS is null)
                 return response;
@@ -2281,7 +2306,7 @@ namespace DnsServerCore.Dns
                 size = (int)stream.Length;
             }
 
-            int padLength = GetEdnsPaddingLength(size, blockSize);
+            int padLength = GetEdnsPaddingLength(size, blockSize, reservedTrailerBytes);
             List<EDnsOption> options = new List<EDnsOption>();
 
             if (response.EDNS.Options is not null)
@@ -2297,6 +2322,14 @@ namespace DnsServerCore.Dns
 
             options.Add(new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[padLength])));
             return response.CloneWithEDnsOptions(options);
+        }
+
+        internal static DnsDatagram MaybeApplyEdnsResponsePadding(DnsDatagram request, DnsDatagram response, DnsTransportProtocol protocol, int reservedTrailerBytes = 0)
+        {
+            if ((response is null) || !RequestHasPaddingOption(request) || !IsEncryptedDnsTransport(protocol))
+                return response;
+
+            return EnsureEdnsResponsePadding(response, EdnsResponsePaddingBlockSize, reservedTrailerBytes);
         }
 
         //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
@@ -3189,6 +3222,12 @@ namespace DnsServerCore.Dns
                 if (unsignedResponse is null)
                     return null;
 
+                //pad before TSIG so the MAC covers the final OPT; reserve the on-wire TSIG trailer for 468-byte alignment
+                int tsigTrailer = 0;
+                if (RequestHasPaddingOption(request) && IsEncryptedDnsTransport(protocol))
+                    tsigTrailer = MeasureTsigResponseTrailerLength(unsignedResponse, request, _tsigKeys);
+
+                unsignedResponse = MaybeApplyEdnsResponsePadding(request, unsignedResponse, protocol, tsigTrailer);
                 return unsignedResponse.SignResponse(request, _tsigKeys);
             }
 
@@ -3196,7 +3235,8 @@ namespace DnsServerCore.Dns
             if (response is null)
                 return null;
 
-            return await PostProcessQueryAsync(request, remoteEP, protocol, response);
+            response = await PostProcessQueryAsync(request, remoteEP, protocol, response);
+            return MaybeApplyEdnsResponsePadding(request, response, protocol);
         }
 
         private async Task<DnsDatagram> PostProcessQueryAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, DnsDatagram response)
@@ -3277,10 +3317,7 @@ namespace DnsServerCore.Dns
                 ednsResponse = response.Clone(null, null, newAdditional);
             }
 
-            //RFC 7830 §4 / RFC 8467: pad responses when the query was padded on encrypted transports
-            if (RequestHasPaddingOption(request) && IsEncryptedDnsTransport(protocol))
-                ednsResponse = EnsureEdnsResponsePadding(ednsResponse);
-
+            //padding is applied in ProcessRequestAsync after PostProcess (and before TSIG) so trailers stay aligned
             return ednsResponse;
         }
 
