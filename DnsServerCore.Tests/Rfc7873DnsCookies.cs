@@ -278,6 +278,67 @@ namespace DnsServerCore.Tests
             Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _));
         }
 
+        [Fact]
+        public void WrongServerCookieVersionAtLengthTwentyFourIsBadCookie()
+        {
+            byte[] secret = Secret(17);
+            byte[] clientCookie = [101, 102, 103, 104, 105, 106, 107, 108];
+            byte[] serverCookie = DnsCookies.GenerateServerCookie(secret, clientCookie, IPAddress.Loopback);
+            serverCookie[0] = 2; // not Version-1
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.COOKIE_OPTION_VERSION1_LENGTH, option.Length);
+            Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out byte[] response));
+            Assert.Equal(DnsCookies.SERVER_COOKIE_VERSION, response[8]);
+        }
+
+        [Theory]
+        [InlineData(9)]
+        [InlineData(15)]
+        [InlineData(16)]
+        [InlineData(23)]
+        public void CookieOptionLengthsBetweenNineAndTwentyThreeAreRejected(int length)
+        {
+            byte[] secret = Secret(19);
+            byte[] option = new byte[length];
+            for (int i = 0; i < option.Length; i++)
+                option[i] = (byte)(i + 1);
+
+            DnsCookies.CookieCheck check = DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _);
+            if (length < 16)
+                Assert.Equal(DnsCookies.CookieCheck.Malformed, check);
+            else
+                Assert.Equal(DnsCookies.CookieCheck.BadCookie, check);
+        }
+
+        [Theory]
+        [InlineData(25)]
+        [InlineData(32)]
+        [InlineData(40)]
+        public void CookieOptionLengthsAboveTwentyFourAreBadCookie(int length)
+        {
+            byte[] secret = Secret(21);
+            byte[] option = new byte[length];
+            for (int i = 0; i < option.Length; i++)
+                option[i] = (byte)(i + 2);
+
+            Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _));
+        }
+
+        [Fact]
+        public void Ipv6ClientAddressBindsTheServerCookie()
+        {
+            byte[] secret = Secret(23);
+            byte[] clientCookie = [111, 112, 113, 114, 115, 116, 117, 118];
+            IPAddress ipv6 = IPAddress.Parse("2001:db8::53");
+            byte[] serverCookie = DnsCookies.GenerateServerCookie(secret, clientCookie, ipv6);
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), ipv6, secret, out _, out _));
+            Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Parse("2001:db8::54"), secret, out _, out _));
+            Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _));
+        }
+
         static byte[] Secret(byte seed)
         {
             byte[] secret = new byte[16];
