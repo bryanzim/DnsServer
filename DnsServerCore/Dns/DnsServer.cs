@@ -2724,7 +2724,7 @@ namespace DnsServerCore.Dns
             return headerAddress;
         }
 
-        private async Task ProcessDoHRequestAsync(HttpContext context, CancellationToken cancellationToken)
+        internal async Task ProcessDoHRequestAsync(HttpContext context, CancellationToken cancellationToken)
         {
             IPEndPoint remoteEP = null;
             {
@@ -2853,6 +2853,13 @@ namespace DnsServerCore.Dns
                         using (MemoryStream mS = new MemoryStream(dnsRequestData))
                         {
                             dnsRequest = DnsDatagram.ReadFrom(mS);
+                            if (dnsRequest.ParsingException is not null)
+                            {
+                                response.StatusCode = 400;
+                                await response.WriteAsync("Bad Request", cancellationToken);
+                                return;
+                            }
+
                             dnsRequest.SetMetadata(new NameServerAddress(new Uri(context.Request.GetDisplayUrl()), context.GetLocalIpAddress()));
                         }
 
@@ -2883,6 +2890,13 @@ namespace DnsServerCore.Dns
 
                             mS.Position = 0;
                             dnsRequest = DnsDatagram.ReadFrom(mS);
+                            if (dnsRequest.ParsingException is not null)
+                            {
+                                response.StatusCode = 400;
+                                await response.WriteAsync("Bad Request", cancellationToken);
+                                return;
+                            }
+
                             dnsRequest.SetMetadata(new NameServerAddress(new Uri(context.Request.GetDisplayUrl()), context.GetLocalIpAddress()));
                         }
 
@@ -2931,6 +2945,12 @@ namespace DnsServerCore.Dns
                 _queryLog?.Write(LoggedEndPoint(remoteEP, forwardedClient), DnsTransportProtocol.Https, dnsRequest, dnsResponse);
                 _statsManager.QueueUpdate(dnsRequest, remoteEP, DnsTransportProtocol.Https, dnsResponse, false);
             }
+            catch (EndOfStreamException)
+            {
+                //RFC 8484 §4.2.1: truncated wire messages are malformed requests
+                if (context.Response.HasStarted == false)
+                    context.Response.StatusCode = 400;
+            }
             catch (IOException)
             {
                 //ignore IO exceptions
@@ -2939,6 +2959,10 @@ namespace DnsServerCore.Dns
             {
                 if (dnsRequest is not null)
                     _queryLog?.Write(LoggedEndPoint(remoteEP, forwardedClient), DnsTransportProtocol.Https, dnsRequest, null);
+
+                //RFC 8484 §4.2.1: malformed DNS messages are HTTP 400, not an empty 200
+                if (context.Response.HasStarted == false)
+                    context.Response.StatusCode = 400;
 
                 _log.Write(remoteEP, DnsTransportProtocol.Https, ex);
             }
