@@ -31,6 +31,9 @@
 		<ProjectReference Include="..\Apps\DnsBlockListApp\DnsBlockListApp.csproj" />
 		<ProjectReference Include="..\Apps\NoDataApp\NoDataApp.csproj" />
 		<ProjectReference Include="..\Apps\FilterAaaaApp\FilterAaaaApp.csproj" />
+		<ProjectReference Include="..\Apps\WeightedRoundRobinApp\WeightedRoundRobinApp.csproj" />
+		<ProjectReference Include="..\Apps\SplitHorizonApp\SplitHorizonApp.csproj" />
+		<ProjectReference Include="..\Apps\FailoverApp\FailoverApp.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>
