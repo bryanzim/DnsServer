@@ -3019,7 +3019,8 @@ namespace DnsServerCore.Dns
 
                     case DnsCookies.CookieCheck.BadCookie:
                         //RFC 7873 §5.2.3: over TCP/DoT/DoH, process the query and return a fresh cookie
-                        if (protocol == DnsTransportProtocol.Udp)
+                        //UdpProxy is still UDP on the wire from the client's perspective
+                        if ((protocol == DnsTransportProtocol.Udp) || (protocol == DnsTransportProtocol.UdpProxy))
                             return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.BADCOOKIE, request.Question, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [DnsCookies.ToOption(cookieOption)]) { Tag = DnsServerResponseType.Authoritative };
 
                         break;

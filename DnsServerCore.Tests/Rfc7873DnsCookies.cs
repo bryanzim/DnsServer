@@ -115,6 +115,24 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task BadCookieOverUdpProxyIsBadCookie()
+        {
+            const string zone = "udp-proxy-bad-cookie.example";
+            _dns.CreateZone(zone);
+
+            byte[] clientCookie = [61, 62, 63, 64, 65, 66, 67, 68];
+            byte[] bogusServer = new byte[20];
+            bogousFill(bogusServer);
+            DnsDatagram request = Query(zone, CookieOption(Concat(clientCookie, bogusServer)));
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.UdpProxy, true);
+
+            Assert.Equal(DnsResponseCode.BADCOOKIE, response.RCODE);
+            byte[] option = FindCookie(response);
+            Assert.NotNull(option);
+            Assert.Equal(clientCookie, option.AsSpan(0, 8).ToArray());
+        }
+
+        [Fact]
         public async Task MultipleCookieOptionsAreFormatError()
         {
             const string zone = "multi-cookie.example";
