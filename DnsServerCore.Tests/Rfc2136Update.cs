@@ -270,6 +270,18 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task UpdateWithANonApexZnameIsNotAuth()
+        {
+            const string zone = "zname-update.example";
+            _dns.CreateZone(zone).Update = AuthZoneUpdate.Allow;
+
+            DnsDatagram response = await _dns.QueryAsync(new DnsDatagram(1, false, DnsOpcode.Update, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("www." + zone, DnsResourceRecordType.SOA, DnsClass.IN)], null, [AddA("www." + zone, "192.0.2.50")]));
+
+            Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
+            Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(zone, "www." + zone, DnsResourceRecordType.A));
+        }
+
+        [Fact]
         public async Task FailedMultiRrUpdateLeavesSerialAndPartialAddsUnchanged()
         {
             const string zone = "atomic-revert.example";
