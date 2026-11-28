@@ -169,5 +169,56 @@ namespace DnsServerCore.Tests
                 new System.Tuple<IPAddress, string>(b, "only.example")
             ]));
         }
+
+        [Fact]
+        public void MemberGroupPropertyPublishesTxtAndGroupAllowQuery()
+        {
+            const string catalog = "group.catalog.example";
+            const string member = "group-member.example";
+            Assert.NotNull(_dns.Server.AuthZoneManager.CreateCatalogZone(catalog));
+            AuthZoneInfo memberInfo = _dns.CreateZone(member);
+            _dns.Server.AuthZoneManager.AddCatalogMemberZone(catalog, memberInfo);
+
+            CatalogZone catalogZone = Assert.IsType<CatalogZone>(_dns.Server.AuthZoneManager.GetAuthZoneInfo(catalog).ApexZone);
+            catalogZone.SetGroupProperty(member, "web");
+            catalogZone.SetGroupAllowQueryProperty("web", [new NetworkAccessControl(IPAddress.Parse("192.0.2.0"), 24)]);
+
+            List<DnsResourceRecord> txt = new List<DnsResourceRecord>();
+            _dns.Server.AuthZoneManager.ListAllZoneRecords(catalog, [DnsResourceRecordType.TXT], txt);
+            DnsResourceRecord group = Assert.Single(txt, record => record.Name.StartsWith("group.ext.", System.StringComparison.OrdinalIgnoreCase));
+            Assert.Equal("web", ((DnsTXTRecordData)group.RDATA).GetText());
+
+            List<DnsResourceRecord> apl = new List<DnsResourceRecord>();
+            _dns.Server.AuthZoneManager.ListAllZoneRecords(catalog, [DnsResourceRecordType.APL], apl);
+            Assert.Contains(apl, record => record.Name.StartsWith("allow-query.ext.group.web.zones.", System.StringComparison.OrdinalIgnoreCase));
+        }
+
+        [Fact]
+        public async Task SecondaryCatalogInheritsAllowQueryFromTheMemberGroup()
+        {
+            const string catalog = "group-inherit.catalog.example";
+            const string member = "group-inherit-member.example";
+            const string memberDomain = "label.zones." + catalog;
+
+            AuthZoneInfo info = _dns.Server.AuthZoneManager.CreateSecondaryCatalogZone(catalog, [new NameServerAddress(IPAddress.Loopback)]);
+            SecondaryCatalogZone secondary = Assert.IsType<SecondaryCatalogZone>(info.ApexZone);
+            AuthZoneInfo memberInfo = _dns.CreateZone(member);
+            memberInfo.ApexZone.CatalogZoneName = catalog;
+
+            DnsResourceRecord soa = new DnsResourceRecord(catalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 2, 900, 300, 604800, 900));
+            DnsResourceRecord ns = new DnsResourceRecord(catalog, DnsResourceRecordType.NS, DnsClass.IN, 900, new DnsNSRecordData("ns.example"));
+            DnsResourceRecord version = new DnsResourceRecord("version." + catalog, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData("2"));
+            DnsResourceRecord ptr = new DnsResourceRecord(memberDomain, DnsResourceRecordType.PTR, DnsClass.IN, 0, new DnsPTRRecordData(member));
+            DnsResourceRecord group = new DnsResourceRecord("group.ext." + memberDomain, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData("web"));
+            DnsResourceRecord groupAcl = new DnsResourceRecord("allow-query.ext.group.web.zones." + catalog, DnsResourceRecordType.APL, DnsClass.IN, 0, NetworkAccessControl.ConvertToAPLRecordData([new NetworkAccessControl(IPAddress.Parse("192.0.2.0"), 24)]));
+            _dns.Server.AuthZoneManager.SyncZoneTransferRecords(catalog, [soa, ns, version, ptr, group, groupAcl, soa]);
+
+            await secondary.ApplyCatalogAfterZoneTransferAsync();
+
+            Assert.True(memberInfo.ApexZone.OverrideCatalogQueryAccess);
+            Assert.Equal(AuthZoneQueryAccess.UseSpecifiedNetworkACL, memberInfo.ApexZone.QueryAccess);
+            Assert.NotNull(memberInfo.ApexZone.QueryAccessNetworkACL);
+            Assert.Contains(memberInfo.ApexZone.QueryAccessNetworkACL, acl => acl.NetworkAddress.Address.Equals(IPAddress.Parse("192.0.2.0")));
+        }
     }
 }

@@ -971,7 +971,28 @@ namespace DnsServerCore.Dns.Zones
             if (records.Count > 0)
                 return NetworkAccessControl.ConvertFromAPLRecordData(records[0].RDATA as DnsAPLRecordData);
 
+            //RFC 9432 §4.2: inherit catalog defaults from the member's group
+            string groupName = GetGroupProperty(memberZoneDomain);
+            if (!string.IsNullOrEmpty(groupName))
+            {
+                string groupDomain = "allow-query.ext.group." + groupName + ".zones." + _name;
+                records = _dnsServer.AuthZoneManager.GetRecords(_name, groupDomain, DnsResourceRecordType.APL);
+                if (records.Count > 0)
+                    return NetworkAccessControl.ConvertFromAPLRecordData(records[0].RDATA as DnsAPLRecordData);
+            }
+
             return [];
+        }
+
+        private string GetGroupProperty(string memberZoneDomain)
+        {
+            string domain = "group.ext." + memberZoneDomain;
+
+            IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
+            if (records.Count > 0)
+                return (records[0].RDATA as DnsTXTRecordData).GetText().ToLowerInvariant();
+
+            return null;
         }
 
         private IReadOnlyCollection<NetworkAccessControl> GetAllowTransferProperty(string memberZoneDomain)
