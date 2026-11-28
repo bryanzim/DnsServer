@@ -71,6 +71,7 @@ namespace DnsServerCore.Tests
 
                 Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
                 Assert.Equal(DnsTsigError.BADKEY, response.TsigError);
+                AssertServerTimeSigned(response);
             }
             finally
             {
@@ -99,6 +100,7 @@ namespace DnsServerCore.Tests
 
                 Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
                 Assert.Equal(DnsTsigError.BADSIG, response.TsigError);
+                AssertServerTimeSigned(response);
             }
             finally
             {
@@ -132,11 +134,28 @@ namespace DnsServerCore.Tests
                 Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
                 Assert.Equal(DnsTsigError.BADTIME, response.TsigError);
                 Assert.True(response.IsSigned);
+                AssertServerTimeSigned(response);
+
+                DnsTSIGRecordData tsig = (DnsTSIGRecordData)response.Additional[response.Additional.Count - 1].RDATA;
+                Assert.Equal(6, tsig.OtherData.Length);
+                Assert.Equal(tsig.TimeSigned, ReadUInt48(tsig.OtherData));
             }
             finally
             {
                 _dns.Server.TsigKeys = previous;
             }
+        }
+
+        static void AssertServerTimeSigned(DnsDatagram response)
+        {
+            DnsTSIGRecordData tsig = (DnsTSIGRecordData)response.Additional[response.Additional.Count - 1].RDATA;
+            ulong now = (ulong)(DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds;
+            Assert.InRange(tsig.TimeSigned, now - 5, now + 5);
+        }
+
+        static ulong ReadUInt48(byte[] data)
+        {
+            return ((ulong)data[0] << 40) | ((ulong)data[1] << 32) | ((ulong)data[2] << 24) | ((ulong)data[3] << 16) | ((ulong)data[4] << 8) | data[5];
         }
 
         [Fact]
