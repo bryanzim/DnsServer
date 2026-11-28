@@ -1,5 +1,6 @@
 using DnsServerCore.Auth;
 using DnsServerCore.Dhcp;
+using DnsServerCore.Dhcp.Options;
 using DnsServerCore.Dns.Zones;
 using System;
 using System.Collections.Generic;
@@ -161,6 +162,25 @@ namespace DnsServerCore.Tests
             IReadOnlyList<DnsResourceRecord> ptrRecords = _dns.Server.AuthZoneManager.GetRecords(reverseZone, reverse, DnsResourceRecordType.PTR);
             Assert.Single(ptrRecords);
             Assert.Equal("case.dhcp.example", ((DnsPTRRecordData)ptrRecords[0].RDATA).Domain);
+        }
+
+        [Fact]
+        public void InformDnsRequiresAMatchingLease()
+        {
+            IPAddress address = IPAddress.Parse("192.0.2.20");
+            byte[] hardware = [0x00, 0x11, 0x22, 0x33, 0x44, 0x99];
+            DhcpMessage inform = new DhcpMessage(DhcpMessageOpCode.BootRequest, DhcpMessageHardwareAddressType.Ethernet, [1, 2, 3, 4], [0, 0], DhcpMessageFlags.None, address, IPAddress.Any, IPAddress.Any, IPAddress.Any, hardware, null, null, [
+                new DhcpMessageTypeOption(DhcpMessageType.Inform),
+                new HostNameOption("inform-host")
+            ]);
+
+            Assert.False(DhcpServer.ShouldPublishInformDns(_scope, inform, "inform-host.dhcp.example", false));
+
+            Lease lease = new Lease(LeaseType.Dynamic, "inform-host.dhcp.example", DhcpMessageHardwareAddressType.Ethernet, hardware, address, null);
+            _scope.CommitLease(lease);
+
+            Assert.True(DhcpServer.ShouldPublishInformDns(_scope, inform, "inform-host.dhcp.example", false));
+            Assert.False(DhcpServer.ShouldPublishInformDns(_scope, inform, "inform-host.dhcp.example", true));
         }
 
         void Publish(string hostName, string address)

@@ -681,7 +681,8 @@ namespace DnsServerCore.Dhcp
 
                             bool clientNoDnsUpdate = (request.ClientFullyQualifiedDomainName is not null) && request.ClientFullyQualifiedDomainName.Flags.HasFlag(ClientFullyQualifiedDomainNameFlags.NoDnsUpdate);
 
-                            if (!string.IsNullOrWhiteSpace(clientDomainName) && !clientNoDnsUpdate && scope.IsAddressInRange(request.ClientIpAddress))
+                            //INFORM must not invent DNS for an unbound client; require a matching lease
+                            if (ShouldPublishInformDns(scope, request, clientDomainName, clientNoDnsUpdate))
                                 AddDnsEntries(scope, clientDomainName, request.ClientIpAddress, false);
                         }
 
@@ -1102,6 +1103,18 @@ namespace DnsServerCore.Dhcp
             {
                 AddDnsEntries(scope, lease.HostName, lease.Address, false);
             }
+        }
+
+        internal static bool ShouldPublishInformDns(Scope scope, DhcpMessage request, string clientDomainName, bool clientNoDnsUpdate)
+        {
+            if (string.IsNullOrWhiteSpace(clientDomainName) || clientNoDnsUpdate)
+                return false;
+
+            if (!scope.IsAddressInRange(request.ClientIpAddress))
+                return false;
+
+            Lease lease = scope.GetExistingLeaseOrOffer(request);
+            return (lease is not null) && lease.Address.Equals(request.ClientIpAddress);
         }
 
         internal void RemoveDnsEntries(Scope scope, Lease lease, bool force = false)
