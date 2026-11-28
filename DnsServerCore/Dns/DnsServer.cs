@@ -4003,39 +4003,37 @@ namespace DnsServerCore.Dns
                 }
             }
 
-            if (!isInZoneTransferAllowedList)
-            {
-                ApexZone apexZone = zoneInfo.ApexZone;
+            ApexZone apexZone = zoneInfo.ApexZone;
 
-                CatalogZone catalogZone = apexZone.CatalogZone;
-                if (catalogZone is not null)
+            CatalogZone catalogZone = apexZone.CatalogZone;
+            if (catalogZone is not null)
+            {
+                if (!apexZone.OverrideCatalogZoneTransfer)
+                    apexZone = catalogZone; //use catalog zone transfer options
+            }
+            else
+            {
+                SecondaryCatalogZone secondaryCatalogZone = apexZone.SecondaryCatalogZone;
+                if (secondaryCatalogZone is not null)
                 {
                     if (!apexZone.OverrideCatalogZoneTransfer)
-                        apexZone = catalogZone; //use catalog zone transfer options
+                        apexZone = secondaryCatalogZone; //use secondary zone transfer options
                 }
-                else
-                {
-                    SecondaryCatalogZone secondaryCatalogZone = apexZone.SecondaryCatalogZone;
-                    if (secondaryCatalogZone is not null)
-                    {
-                        if (!apexZone.OverrideCatalogZoneTransfer)
-                            apexZone = secondaryCatalogZone; //use secondary zone transfer options
-                    }
-                }
+            }
 
-                if (!await IsZoneTransferAllowed(apexZone))
-                {
-                    _log.Write(remoteEP, protocol, "DNS Server refused a zone transfer request since the request IP address is not allowed by the zone: " + zoneInfo.DisplayName);
+            //the global allowlist may authorize the peer network, but per-zone TSIG is still required
+            if (!isInZoneTransferAllowedList && !await IsZoneTransferAllowed(apexZone))
+            {
+                _log.Write(remoteEP, protocol, "DNS Server refused a zone transfer request since the request IP address is not allowed by the zone: " + zoneInfo.DisplayName);
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
-                }
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+            }
 
-                if (!IsTsigAuthenticated(apexZone))
-                {
-                    _log.Write(remoteEP, protocol, "DNS Server refused a zone transfer request since the request is missing TSIG auth required by the zone: " + zoneInfo.DisplayName);
+            if (!IsTsigAuthenticated(apexZone))
+            {
+                _log.Write(remoteEP, protocol, "DNS Server refused a zone transfer request since the request is missing TSIG auth required by the zone: " + zoneInfo.DisplayName);
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
-                }
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
             }
 
             _log.Write(remoteEP, protocol, "DNS Server received zone transfer request for zone: " + zoneInfo.DisplayName);
