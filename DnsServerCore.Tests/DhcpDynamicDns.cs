@@ -117,6 +117,19 @@ namespace DnsServerCore.Tests
             Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(Zone, "*.dhcp.example", DnsResourceRecordType.A));
         }
 
+        [Theory]
+        [InlineData(DnsResourceRecordType.A, false)]
+        [InlineData(DnsResourceRecordType.RRSIG, false)]
+        [InlineData(DnsResourceRecordType.NSEC, false)]
+        [InlineData(DnsResourceRecordType.NSEC3, false)]
+        [InlineData(DnsResourceRecordType.NSEC3PARAM, false)]
+        [InlineData(DnsResourceRecordType.TXT, true)]
+        [InlineData(DnsResourceRecordType.CNAME, true)]
+        public void DnssecMetadataIsNotADhcpAddressConflict(DnsResourceRecordType type, bool conflicts)
+        {
+            Assert.Equal(conflicts, DhcpServer.IsDnsAddressConflict(type));
+        }
+
         [Fact]
         public void ReservedLeaseDoesNotOverwriteCnameAtSameName()
         {

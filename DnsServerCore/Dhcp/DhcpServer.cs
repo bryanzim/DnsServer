@@ -1068,6 +1068,23 @@ namespace DnsServerCore.Dhcp
             return GetReservedLeaseHostLabel(reservedLeaseHostName, domainName) + "." + domainName;
         }
 
+        //A may coexist with DNSSEC metadata; other types (CNAME, TXT, ...) block a DHCP A update
+        internal static bool IsDnsAddressConflict(DnsResourceRecordType type)
+        {
+            switch (type)
+            {
+                case DnsResourceRecordType.A:
+                case DnsResourceRecordType.RRSIG:
+                case DnsResourceRecordType.NSEC:
+                case DnsResourceRecordType.NSEC3:
+                case DnsResourceRecordType.NSEC3PARAM:
+                    return false;
+
+                default:
+                    return true;
+            }
+        }
+
         internal void AddDnsEntries(Scope scope, Lease lease)
         {
             if (lease.Type == LeaseType.Reserved)
@@ -1246,7 +1263,7 @@ namespace DnsServerCore.Dhcp
 
                     foreach (DnsResourceRecord existingAtNameRecord in existingAtName)
                     {
-                        if (existingAtNameRecord.Type != DnsResourceRecordType.A)
+                        if (IsDnsAddressConflict(existingAtNameRecord.Type))
                         {
                             _log.Write("DHCP Server cannot update DNS: '" + domain + "' already has a " + existingAtNameRecord.Type + " record.");
                             return;
