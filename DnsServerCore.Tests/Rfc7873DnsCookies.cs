@@ -10,7 +10,7 @@ using Xunit;
 
 namespace DnsServerCore.Tests
 {
-    // RFC 7877 / RFC 9018 DNS Cookies
+    // RFC 7873 / RFC 9018 DNS Cookies
     // https://www.rfc-editor.org/rfc/rfc7873
     // https://www.rfc-editor.org/rfc/rfc9018
     public sealed class Rfc7873DnsCookies : IClassFixture<DnsServerFixture>
