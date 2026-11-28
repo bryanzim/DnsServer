@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Net;
 using System.Threading.Tasks;
+using DnsServerCore.Dns;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
@@ -15,6 +16,22 @@ namespace DnsServerCore.Tests
         public Rfc2308Cache(DnsServerFixture dns)
         {
             _dns = dns;
+        }
+
+        [Theory]
+        [InlineData(2000, 1800, 1800, 200)]
+        [InlineData(500, 1800, 300, 200)]
+        [InlineData(100, 1800, 0, 100)]
+        [InlineData(200, 1800, 0, 200)]
+        [InlineData(0, 1800, 0, 0)]
+        [InlineData(2000, 0, 0, 2000)]
+        public void ServeStaleWaitLeavesBudgetBeforeClientTimeout(int clientTimeout, int maxWait, int expectedWait, int expectedRemaining)
+        {
+            DnsServer.GetServeStaleWaitIntervals(clientTimeout, maxWait, out int waitTimeout, out int remainingTimeout);
+
+            Assert.Equal(expectedWait, waitTimeout);
+            Assert.Equal(expectedRemaining, remainingTimeout);
+            Assert.Equal(clientTimeout, waitTimeout + remainingTimeout);
         }
 
         [Fact]

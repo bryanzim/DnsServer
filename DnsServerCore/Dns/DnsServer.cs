@@ -5350,6 +5350,20 @@ namespace DnsServerCore.Dns
             return response;
         }
 
+        //RFC 8767: try stale after waiting up to maxWait, leaving ~200ms before the client timeout when possible.
+        //Clamp so a short clientTimeout never yields a negative wait that then inflates the second wait.
+        internal static void GetServeStaleWaitIntervals(int clientTimeout, int serveStaleMaxWaitTime, out int waitTimeout, out int remainingTimeout)
+        {
+            if (clientTimeout < 0)
+                clientTimeout = 0;
+
+            if (serveStaleMaxWaitTime < 0)
+                serveStaleMaxWaitTime = 0;
+
+            waitTimeout = Math.Min(serveStaleMaxWaitTime, Math.Max(0, clientTimeout - SERVE_STALE_TIME_DIFFERENCE));
+            remainingTimeout = Math.Max(0, clientTimeout - waitTimeout);
+        }
+
         internal static NetworkAddress SelectClientSubnet(IPAddress clientAddress, IPAddress ecsAddress, byte ecsPrefixLength, byte maximumPrefixLength)
         {
             if ((clientAddress is null) || (ecsAddress is null) || (ecsPrefixLength == 0) || (maximumPrefixLength == 0))
@@ -5561,7 +5575,7 @@ namespace DnsServerCore.Dns
 
             if (_serveStale)
             {
-                int waitTimeout = Math.Min(_serveStaleMaxWaitTime, clientTimeout - SERVE_STALE_TIME_DIFFERENCE); //200ms before client timeout or max 1800ms [RFC 8767]
+                GetServeStaleWaitIntervals(clientTimeout, _serveStaleMaxWaitTime, out int waitTimeout, out int remainingTimeout); //200ms before client timeout or max 1800ms [RFC 8767]
                 using CancellationTokenSource timeoutCancellationTokenSource = new CancellationTokenSource();
 
                 //wait till short timeout for response
@@ -5588,9 +5602,7 @@ namespace DnsServerCore.Dns
 
                     //no stale record was found
                     //wait till full timeout before responding as ServerFailure
-                    int timeout = clientTimeout - waitTimeout;
-
-                    if ((await Task.WhenAny(resolverTask, Task.Delay(timeout, timeoutCancellationTokenSource.Token)) == resolverTask) || (resolverTask.Status == TaskStatus.RanToCompletion))
+                    if ((remainingTimeout > 0) && ((await Task.WhenAny(resolverTask, Task.Delay(remainingTimeout, timeoutCancellationTokenSource.Token)) == resolverTask) || (resolverTask.Status == TaskStatus.RanToCompletion)))
                     {
                         //resolver signaled
                         timeoutCancellationTokenSource.Cancel(); //to stop delay task
