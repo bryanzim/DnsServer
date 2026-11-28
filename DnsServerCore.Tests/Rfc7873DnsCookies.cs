@@ -236,6 +236,48 @@ namespace DnsServerCore.Tests
             Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(response), IPAddress.Loopback, secret, out _, out _));
         }
 
+        [Fact]
+        public void ServerCookieAFewMinutesInTheFutureIsAccepted()
+        {
+            byte[] secret = Secret(11);
+            byte[] clientCookie = [71, 72, 73, 74, 75, 76, 77, 78];
+            byte[] serverCookie = DnsCookies.GenerateServerCookieAt(secret, clientCookie, IPAddress.Loopback, DateTime.UtcNow.AddMinutes(3));
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _));
+        }
+
+        [Fact]
+        public void ServerCookieTooFarInTheFutureIsBadCookie()
+        {
+            byte[] secret = Secret(13);
+            byte[] clientCookie = [81, 82, 83, 84, 85, 86, 87, 88];
+            byte[] serverCookie = DnsCookies.GenerateServerCookieAt(secret, clientCookie, IPAddress.Loopback, DateTime.UtcNow.AddMinutes(30));
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out byte[] response));
+            Assert.Equal(DnsCookies.SERVER_COOKIE_VERSION, response[8]);
+            Assert.Equal(DnsCookies.COOKIE_OPTION_VERSION1_LENGTH, response.Length);
+        }
+
+        [Fact]
+        public void VersionOneServerCookieIsSixteenOctetsWithSipHash()
+        {
+            byte[] secret = Secret(15);
+            byte[] clientCookie = [91, 92, 93, 94, 95, 96, 97, 98];
+            byte[] serverCookie = DnsCookies.GenerateServerCookie(secret, clientCookie, IPAddress.Loopback);
+
+            Assert.Equal(DnsCookies.SERVER_COOKIE_LENGTH, serverCookie.Length);
+            Assert.Equal(DnsCookies.SERVER_COOKIE_VERSION, serverCookie[0]);
+            Assert.Equal(0, serverCookie[1]);
+            Assert.Equal(0, serverCookie[2]);
+            Assert.Equal(0, serverCookie[3]);
+
+            byte[] option = Concat(clientCookie, serverCookie);
+            Assert.Equal(DnsCookies.COOKIE_OPTION_VERSION1_LENGTH, option.Length);
+            Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _));
+        }
+
         static byte[] Secret(byte seed)
         {
             byte[] secret = new byte[16];

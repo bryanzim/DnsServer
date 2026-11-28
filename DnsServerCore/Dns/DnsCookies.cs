@@ -18,6 +18,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 using System;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -30,10 +31,13 @@ namespace DnsServerCore.Dns
     static class DnsCookies
     {
         public const int CLIENT_COOKIE_LENGTH = 8;
-        public const int SERVER_COOKIE_LENGTH = 16;
+        public const int SERVER_COOKIE_LENGTH = 16; //RFC 9018 Version-1 server cookie
         public const int COOKIE_OPTION_MIN = CLIENT_COOKIE_LENGTH;
         public const int COOKIE_OPTION_MAX = CLIENT_COOKIE_LENGTH + 32;
+        public const int COOKIE_OPTION_VERSION1_LENGTH = CLIENT_COOKIE_LENGTH + SERVER_COOKIE_LENGTH; //24
+        public const byte SERVER_COOKIE_VERSION = 1;
         static readonly TimeSpan SERVER_COOKIE_LIFETIME = TimeSpan.FromHours(1);
+        static readonly TimeSpan SERVER_COOKIE_FUTURE_SKEW = TimeSpan.FromMinutes(5); //RFC 9018 §4.3
         static readonly TimeSpan SERVER_COOKIE_REFRESH_AGE = TimeSpan.FromMinutes(30); //RFC 9018: refresh after half lifetime
 
         public enum CookieCheck
@@ -85,8 +89,15 @@ namespace DnsServerCore.Dns
                 return CookieCheck.ClientOnly;
             }
 
-            byte[] serverCookie = new byte[raw.Length - CLIENT_COOKIE_LENGTH];
-            Buffer.BlockCopy(raw, CLIENT_COOKIE_LENGTH, serverCookie, 0, serverCookie.Length);
+            //RFC 9018 §4.4: Version-1 COOKIE option length MUST be precisely 24 bytes
+            if (raw.Length != COOKIE_OPTION_VERSION1_LENGTH)
+            {
+                responseCookieOption = BuildOption(clientCookie, GenerateServerCookie(secret, clientCookie, clientAddress));
+                return CookieCheck.BadCookie;
+            }
+
+            byte[] serverCookie = new byte[SERVER_COOKIE_LENGTH];
+            Buffer.BlockCopy(raw, CLIENT_COOKIE_LENGTH, serverCookie, 0, SERVER_COOKIE_LENGTH);
 
             if (!IsServerCookieValid(secret, clientCookie, clientAddress, serverCookie, out TimeSpan age))
             {
@@ -118,74 +129,146 @@ namespace DnsServerCore.Dns
 
         public static byte[] GenerateServerCookie(byte[] secret, byte[] clientCookie, IPAddress clientAddress)
         {
-            byte[] timestamp = BitConverter.GetBytes(ToUnixTime(DateTime.UtcNow));
-            if (BitConverter.IsLittleEndian)
-                Array.Reverse(timestamp);
+            return GenerateServerCookieAt(secret, clientCookie, clientAddress, DateTime.UtcNow);
+        }
 
-            byte[] hash = ComputeHash(secret, clientCookie, clientAddress, timestamp);
-            byte[] serverCookie = new byte[4 + SERVER_COOKIE_LENGTH];
-            Buffer.BlockCopy(timestamp, 0, serverCookie, 0, 4);
-            Buffer.BlockCopy(hash, 0, serverCookie, 4, SERVER_COOKIE_LENGTH);
-            return serverCookie;
+        //test helper: build a Version-1 server cookie with an explicit unix timestamp
+        internal static byte[] GenerateServerCookieAt(byte[] secret, byte[] clientCookie, IPAddress clientAddress, DateTime utcIssued)
+        {
+            uint timestamp = ToUnixTime(utcIssued);
+            Span<byte> serverCookie = stackalloc byte[SERVER_COOKIE_LENGTH];
+            serverCookie[0] = SERVER_COOKIE_VERSION;
+            serverCookie[1] = 0;
+            serverCookie[2] = 0;
+            serverCookie[3] = 0;
+            BinaryPrimitives.WriteUInt32BigEndian(serverCookie.Slice(4, 4), timestamp);
+
+            Span<byte> hash = stackalloc byte[8];
+            ComputeSipHash(secret, clientCookie, serverCookie.Slice(0, 8), clientAddress, hash);
+            hash.CopyTo(serverCookie.Slice(8, 8));
+
+            return serverCookie.ToArray();
         }
 
         static bool IsServerCookieValid(byte[] secret, byte[] clientCookie, IPAddress clientAddress, byte[] serverCookie, out TimeSpan age)
         {
             age = TimeSpan.Zero;
 
-            if (serverCookie.Length != 4 + SERVER_COOKIE_LENGTH)
+            if ((serverCookie.Length != SERVER_COOKIE_LENGTH) || (serverCookie[0] != SERVER_COOKIE_VERSION))
                 return false;
 
-            byte[] timestamp = new byte[4];
-            Buffer.BlockCopy(serverCookie, 0, timestamp, 0, 4);
-
-            byte[] expected = ComputeHash(secret, clientCookie, clientAddress, timestamp);
-            //compare the full hash without early exit (timing side channel)
-            if (!CryptographicOperations.FixedTimeEquals(serverCookie.AsSpan(4, SERVER_COOKIE_LENGTH), expected))
+            Span<byte> expected = stackalloc byte[8];
+            ComputeSipHash(secret, clientCookie, serverCookie.AsSpan(0, 8), clientAddress, expected);
+            if (!CryptographicOperations.FixedTimeEquals(serverCookie.AsSpan(8, 8), expected))
                 return false;
 
-            byte[] tsBytes = new byte[4];
-            Buffer.BlockCopy(timestamp, 0, tsBytes, 0, 4);
-            if (BitConverter.IsLittleEndian)
-                Array.Reverse(tsBytes);
+            uint timestamp = BinaryPrimitives.ReadUInt32BigEndian(serverCookie.AsSpan(4, 4));
+            DateTime issued = FromUnixTime(timestamp);
+            DateTime now = DateTime.UtcNow;
+            age = now - issued;
 
-            DateTime issued = FromUnixTime(BitConverter.ToUInt32(tsBytes, 0));
-            age = DateTime.UtcNow - issued;
+            //RFC 9018 §4.3: allow ~1 hour past and ~5 minutes future
             if (age < TimeSpan.Zero)
-                age = -age;
+            {
+                if ((-age) > SERVER_COOKIE_FUTURE_SKEW)
+                    return false;
+
+                age = TimeSpan.Zero; //treat near-future as fresh for refresh decisions
+                return true;
+            }
 
             return age <= SERVER_COOKIE_LIFETIME;
         }
 
-        //test helper: build a server cookie with an explicit unix timestamp
-        internal static byte[] GenerateServerCookieAt(byte[] secret, byte[] clientCookie, IPAddress clientAddress, DateTime utcIssued)
+        static void ComputeSipHash(byte[] secret, byte[] clientCookie, ReadOnlySpan<byte> versionReservedTimestamp, IPAddress clientAddress, Span<byte> hashOut)
         {
-            byte[] timestamp = BitConverter.GetBytes(ToUnixTime(utcIssued));
-            if (BitConverter.IsLittleEndian)
-                Array.Reverse(timestamp);
+            IPAddress normalized = NormalizeClientAddress(clientAddress);
+            byte[] addressBytes = normalized.GetAddressBytes();
 
-            byte[] hash = ComputeHash(secret, clientCookie, clientAddress, timestamp);
-            byte[] serverCookie = new byte[4 + SERVER_COOKIE_LENGTH];
-            Buffer.BlockCopy(timestamp, 0, serverCookie, 0, 4);
-            Buffer.BlockCopy(hash, 0, serverCookie, 4, SERVER_COOKIE_LENGTH);
-            return serverCookie;
+            //RFC 9018: Client Cookie | Version | Reserved | Timestamp | Client-IP → 20 (IPv4) or 32 (IPv6) bytes
+            Span<byte> message = stackalloc byte[CLIENT_COOKIE_LENGTH + 8 + addressBytes.Length];
+            clientCookie.CopyTo(message);
+            versionReservedTimestamp.CopyTo(message.Slice(CLIENT_COOKIE_LENGTH, 8));
+            addressBytes.CopyTo(message.Slice(CLIENT_COOKIE_LENGTH + 8));
+
+            SipHash24(secret, message, hashOut);
         }
 
-        static byte[] ComputeHash(byte[] secret, byte[] clientCookie, IPAddress clientAddress, byte[] timestamp)
+        //SipHash-2-4 (https://www.aumasson.jp/siphash/siphash.pdf) — RFC 9018 default PRF
+        static void SipHash24(ReadOnlySpan<byte> key, ReadOnlySpan<byte> message, Span<byte> hashOut)
         {
-            byte[] addressBytes = NormalizeClientAddress(clientAddress).GetAddressBytes();
-            byte[] message = new byte[clientCookie.Length + addressBytes.Length + timestamp.Length];
-            Buffer.BlockCopy(clientCookie, 0, message, 0, clientCookie.Length);
-            Buffer.BlockCopy(addressBytes, 0, message, clientCookie.Length, addressBytes.Length);
-            Buffer.BlockCopy(timestamp, 0, message, clientCookie.Length + addressBytes.Length, timestamp.Length);
+            if (key.Length < 16)
+                throw new ArgumentException("SipHash key must be 16 bytes.", nameof(key));
 
-            using (HMACSHA256 hmac = new HMACSHA256(secret))
+            ulong k0 = BinaryPrimitives.ReadUInt64LittleEndian(key);
+            ulong k1 = BinaryPrimitives.ReadUInt64LittleEndian(key.Slice(8));
+
+            ulong v0 = 0x736f6d6570736575UL ^ k0;
+            ulong v1 = 0x646f72616e646f6dUL ^ k1;
+            ulong v2 = 0x6c7967656e657261UL ^ k0;
+            ulong v3 = 0x7465646279746573UL ^ k1;
+
+            int length = message.Length;
+            int offset = 0;
+
+            while (offset + 8 <= length)
             {
-                byte[] full = hmac.ComputeHash(message);
-                byte[] truncated = new byte[SERVER_COOKIE_LENGTH];
-                Buffer.BlockCopy(full, 0, truncated, 0, SERVER_COOKIE_LENGTH);
-                return truncated;
+                ulong m = BinaryPrimitives.ReadUInt64LittleEndian(message.Slice(offset, 8));
+                v3 ^= m;
+                SipRound(ref v0, ref v1, ref v2, ref v3);
+                SipRound(ref v0, ref v1, ref v2, ref v3);
+                v0 ^= m;
+                offset += 8;
             }
+
+            ulong last = ((ulong)length) << 56;
+            switch (length & 7)
+            {
+                case 7: last |= ((ulong)message[offset + 6]) << 48; goto case 6;
+                case 6: last |= ((ulong)message[offset + 5]) << 40; goto case 5;
+                case 5: last |= ((ulong)message[offset + 4]) << 32; goto case 4;
+                case 4: last |= ((ulong)message[offset + 3]) << 24; goto case 3;
+                case 3: last |= ((ulong)message[offset + 2]) << 16; goto case 2;
+                case 2: last |= ((ulong)message[offset + 1]) << 8; goto case 1;
+                case 1: last |= message[offset]; break;
+            }
+
+            v3 ^= last;
+            SipRound(ref v0, ref v1, ref v2, ref v3);
+            SipRound(ref v0, ref v1, ref v2, ref v3);
+            v0 ^= last;
+
+            v2 ^= 0xff;
+            SipRound(ref v0, ref v1, ref v2, ref v3);
+            SipRound(ref v0, ref v1, ref v2, ref v3);
+            SipRound(ref v0, ref v1, ref v2, ref v3);
+            SipRound(ref v0, ref v1, ref v2, ref v3);
+
+            ulong hash = v0 ^ v1 ^ v2 ^ v3;
+            BinaryPrimitives.WriteUInt64LittleEndian(hashOut, hash);
+        }
+
+        static void SipRound(ref ulong v0, ref ulong v1, ref ulong v2, ref ulong v3)
+        {
+            v0 += v1;
+            v1 = RotateLeft(v1, 13);
+            v1 ^= v0;
+            v0 = RotateLeft(v0, 32);
+            v2 += v3;
+            v3 = RotateLeft(v3, 16);
+            v3 ^= v2;
+            v0 += v3;
+            v3 = RotateLeft(v3, 21);
+            v3 ^= v0;
+            v2 += v1;
+            v1 = RotateLeft(v1, 17);
+            v1 ^= v2;
+            v2 = RotateLeft(v2, 32);
+        }
+
+        static ulong RotateLeft(ulong value, int bits)
+        {
+            return (value << bits) | (value >> (64 - bits));
         }
 
         //RFC 9018: bind the cookie to a stable client IP; map IPv4-mapped IPv6 to IPv4
