@@ -832,7 +832,7 @@ namespace DnsServerCore.Dns.Zones
             addedRecords ??= new List<DnsResourceRecord>();
             deletedRecords ??= new List<DnsResourceRecord>();
 
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
 
             for (int i = 0; i < zones.Count; i++)
             {
@@ -905,7 +905,7 @@ namespace DnsServerCore.Dns.Zones
             List<DnsResourceRecord> partialNSec3Records = new List<DnsResourceRecord>(zones.Count);
             int apexLabelCount = DnsRRSIGRecordData.GetLabelCount(_name);
 
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
 
             //list all partial NSEC3 records
             foreach (AuthZone zone in zones)
@@ -2060,7 +2060,7 @@ namespace DnsServerCore.Dns.Zones
                 return;
             }
 
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
             AuthZone nextZone = _dnsServer.AuthZoneManager.FindNextSubDomainZone(_name, domain);
             string nextName = nextZone is null ? _name : nextZone.Name;
             DnsResourceRecord removedNsec = new DnsResourceRecord(domain, DnsResourceRecordType.NSEC, DnsClass.IN, ttl, new DnsNSECRecordData(nextName, new List<DnsResourceRecordType>() { DnsResourceRecordType.NSEC }));
@@ -2083,7 +2083,7 @@ namespace DnsServerCore.Dns.Zones
             if (_dnsServer.AuthZoneManager.SubDomainExistsFor(_name, domain))
                 return;
 
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
             PrimarySubDomainZone removedName = new PrimarySubDomainZone(this, domain);
             IReadOnlyList<DnsResourceRecord> nsec3Records = GetUpdatedNSec3RRSetFor(removedName, ttl, true);
             if (nsec3Records.Count == 0)
@@ -2186,7 +2186,7 @@ namespace DnsServerCore.Dns.Zones
 
         private void UpdateNSecRRSetFor(AuthZone zone)
         {
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
 
             IReadOnlyList<DnsResourceRecord> newNSecRecords = GetUpdatedNSecRRSetFor(zone, ttl);
             if (newNSecRecords.Count > 0)
@@ -2237,7 +2237,7 @@ namespace DnsServerCore.Dns.Zones
 
         private void UpdateNSec3RRSetFor(AuthZone zone)
         {
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
             bool noSubDomainExistsForEmptyZone = (zone.IsEmpty || zone.HasOnlyNSec3Records()) && !_dnsServer.AuthZoneManager.SubDomainExistsFor(_name, zone.Name);
 
             IReadOnlyList<DnsResourceRecord> newNSec3Records = GetUpdatedNSec3RRSetFor(zone, ttl, noSubDomainExistsForEmptyZone);

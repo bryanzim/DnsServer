@@ -1,4 +1,6 @@
 using DnsServerCore.ApplicationCommon;
+using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
@@ -154,6 +156,24 @@ namespace DnsServerCore.Tests
             Assert.Equal(DnsResponseCode.NoError, response.RCODE);
             Assert.False(response.AuthoritativeAnswer);
             Assert.Null(DnsTest.Find(response.Authority, DnsResourceRecordType.SOA));
+        }
+
+        [Fact]
+        public void NegativeCacheClampsNsecAndCoveringRrSigTtl()
+        {
+            DnsResourceRecord soa = new DnsResourceRecord("example", DnsResourceRecordType.SOA, DnsClass.IN, 7200, new DnsSOARecordData("ns.example", "hostmaster.example", 1, 900, 300, 604800, 60));
+            DnsResourceRecord nsec = new DnsResourceRecord("gone.example", DnsResourceRecordType.NSEC, DnsClass.IN, 7200, new DnsNSECRecordData("www.example", [DnsResourceRecordType.A]));
+            DnsResourceRecord nsec3 = new DnsResourceRecord("hash.example", DnsResourceRecordType.NSEC3, DnsClass.IN, 7200, new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, DnssecNSEC3Flags.None, 0, Array.Empty<byte>(), new byte[20], [DnsResourceRecordType.A]));
+            DnsResourceRecord rrsig = new DnsResourceRecord("gone.example", DnsResourceRecordType.RRSIG, DnsClass.IN, 7200, new DnsRRSIGRecordData(DnsResourceRecordType.NSEC, DnssecAlgorithm.ED25519, 2, 7200, 1, 0, 1, "example", new byte[64]));
+            DnsResourceRecord ns = new DnsResourceRecord("example", DnsResourceRecordType.NS, DnsClass.IN, 7200, new DnsNSRecordData("ns.example"));
+
+            IReadOnlyList<DnsResourceRecord> clamped = NegativeCache.WithNegativeCacheTtl([soa, nsec, nsec3, rrsig, ns]);
+
+            Assert.Equal(60u, clamped[0].TTL);
+            Assert.Equal(60u, clamped[1].TTL);
+            Assert.Equal(60u, clamped[2].TTL);
+            Assert.Equal(60u, clamped[3].TTL);
+            Assert.Equal(7200u, clamped[4].TTL);
         }
 
         void SetSoa(string zone, uint ttl, uint minimum)

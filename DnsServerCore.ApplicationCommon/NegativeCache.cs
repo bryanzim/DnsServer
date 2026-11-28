@@ -43,22 +43,55 @@ namespace DnsServerCore.ApplicationCommon
                 return records;
 
             uint negativeTtl = Math.Min(soaRecord.OriginalTtlValue, soa.Minimum);
-            if (negativeTtl == soaRecord.OriginalTtlValue)
-                return records;
 
             DnsResourceRecord[] copy = new DnsResourceRecord[records.Count];
+            bool changed = false;
 
             for (int i = 0; i < records.Count; i++)
             {
                 DnsResourceRecord record = records[i];
 
-                if ((record.Type == DnsResourceRecordType.SOA) || ((record.Type == DnsResourceRecordType.RRSIG) && (record.RDATA is DnsRRSIGRecordData rrsig) && (rrsig.TypeCovered == DnsResourceRecordType.SOA)))
+                //RFC 2308 §3 / RFC 9077: SOA, NSEC/NSEC3, and their covering RRSIGs use the negative TTL
+                if (UsesNegativeCacheTtl(record) && (record.OriginalTtlValue != negativeTtl))
+                {
                     copy[i] = new DnsResourceRecord(record.Name, record.Type, record.Class, negativeTtl, record.RDATA) { Tag = record.Tag };
+                    changed = true;
+                }
                 else
+                {
                     copy[i] = record;
+                }
             }
 
-            return copy;
+            return changed ? copy : records;
+        }
+
+        static bool UsesNegativeCacheTtl(DnsResourceRecord record)
+        {
+            switch (record.Type)
+            {
+                case DnsResourceRecordType.SOA:
+                case DnsResourceRecordType.NSEC:
+                case DnsResourceRecordType.NSEC3:
+                    return true;
+
+                case DnsResourceRecordType.RRSIG:
+                    if (record.RDATA is DnsRRSIGRecordData rrsig)
+                    {
+                        switch (rrsig.TypeCovered)
+                        {
+                            case DnsResourceRecordType.SOA:
+                            case DnsResourceRecordType.NSEC:
+                            case DnsResourceRecordType.NSEC3:
+                                return true;
+                        }
+                    }
+
+                    return false;
+
+                default:
+                    return false;
+            }
         }
     }
 }
