@@ -258,13 +258,15 @@ namespace DnsServerCore.Dns.Zones
                                 {
                                     string memberZoneDomain = subdomain + "." + _name;
 
-                                    //a later difference in this transfer wins, so an add followed by a delete does not recreate the member
-                                    //a new label is a new membership, so the existing zone is removed and provisioned again
-                                    if (_membersIndex.TryGetValue(memberZoneName, out string existingMemberZoneDomain) && !existingMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase))
-                                        membersToRemove[memberZoneName] = null;
-                                    else
-                                        membersToRemove.Remove(memberZoneName);
+                                    //a later delete in this transfer still wins over an earlier add
+                                    //a second label for the same member is ignored so AXFR TryAdd and IXFR agree
+                                    if (membersToAdd.ContainsKey(memberZoneName))
+                                        break;
 
+                                    if (_membersIndex.TryGetValue(memberZoneName, out string existingMemberZoneDomain) && !existingMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase))
+                                        break;
+
+                                    membersToRemove.Remove(memberZoneName);
                                     membersToAdd[memberZoneName] = memberZoneDomain;
                                     membersToUpdate[memberZoneName] = memberZoneDomain;
                                 }
@@ -636,8 +638,9 @@ namespace DnsServerCore.Dns.Zones
                             ApexZone catalogApexZone = _dnsServer.AuthZoneManager.GetApexZone(newCatalogZoneName);
                             if (catalogApexZone is SecondaryCatalogZone secondaryCatalogZone)
                             {
-                                //found secondary catalog zone; transfer ownership to it
-                                memberApexZone.CatalogZoneName = secondaryCatalogZone._name;
+                                //RFC 9432 §5.6: migrate only once the member appears in the new catalog
+                                if (secondaryCatalogZone._membersIndex.ContainsKey(zoneName))
+                                    memberApexZone.CatalogZoneName = secondaryCatalogZone._name;
                             }
                             else
                             {

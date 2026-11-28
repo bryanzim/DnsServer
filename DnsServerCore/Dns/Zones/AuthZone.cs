@@ -438,7 +438,7 @@ namespace DnsServerCore.Dns.Zones
             foreach (string subDomain in subDomains)
             {
                 IReadOnlyList<DnsResourceRecord> ptrRecords = dnsServer.AuthZoneManager.GetRecords(_name, subDomain + ".zones." + _name, DnsResourceRecordType.PTR);
-                if (ptrRecords.Count > 0)
+                if (ptrRecords.Count == 1)
                     yield return new KeyValuePair<string, string>((ptrRecords[0].RDATA as DnsPTRRecordData).Domain, ptrRecords[0].Name);
             }
         }

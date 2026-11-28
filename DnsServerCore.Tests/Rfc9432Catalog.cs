@@ -114,6 +114,36 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task ChangeOfOwnershipWaitsUntilTheNewCatalogListsTheMember()
+        {
+            const string oldCatalog = "coo-old.catalog.example";
+            const string newCatalog = "coo-new.catalog.example";
+            const string member = "coo-wait.example";
+
+            AuthZoneInfo oldInfo = _dns.Server.AuthZoneManager.CreateSecondaryCatalogZone(oldCatalog, [new NameServerAddress(IPAddress.Loopback)]);
+            AuthZoneInfo newInfo = _dns.Server.AuthZoneManager.CreateSecondaryCatalogZone(newCatalog, [new NameServerAddress(IPAddress.Loopback)]);
+            SecondaryCatalogZone oldSecondary = Assert.IsType<SecondaryCatalogZone>(oldInfo.ApexZone);
+            SecondaryCatalogZone newSecondary = Assert.IsType<SecondaryCatalogZone>(newInfo.ApexZone);
+
+            AuthZoneInfo memberInfo = _dns.CreateZone(member);
+            memberInfo.ApexZone.CatalogZoneName = oldCatalog;
+            string memberDomain = "label.zones." + oldCatalog;
+            oldSecondary.ReplaceMembersIndexForTests(new Dictionary<string, string> { [member] = memberDomain });
+
+            DnsResourceRecord soa = new DnsResourceRecord(oldCatalog, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns.example", "hostmaster.example", 2, 900, 300, 604800, 900));
+            DnsResourceRecord ns = new DnsResourceRecord(oldCatalog, DnsResourceRecordType.NS, DnsClass.IN, 900, new DnsNSRecordData("ns.example"));
+            DnsResourceRecord version = new DnsResourceRecord("version." + oldCatalog, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData("2"));
+            DnsResourceRecord ptr = new DnsResourceRecord(memberDomain, DnsResourceRecordType.PTR, DnsClass.IN, 0, new DnsPTRRecordData(member));
+            DnsResourceRecord coo = new DnsResourceRecord("coo." + memberDomain, DnsResourceRecordType.PTR, DnsClass.IN, 0, new DnsPTRRecordData(newCatalog));
+            _dns.Server.AuthZoneManager.SyncZoneTransferRecords(oldCatalog, [soa, ns, version, ptr, coo, soa]);
+
+            await oldSecondary.ApplyCatalogAfterZoneTransferAsync();
+
+            Assert.Equal(oldCatalog, memberInfo.ApexZone.CatalogZoneName, ignoreCase: true);
+            Assert.Empty(newSecondary.GetAllMemberZoneNames());
+        }
+
+        [Fact]
         public void CatalogPrimaryTsigKeyPrefersTheLargestSameKeySet()
         {
             IPAddress a = IPAddress.Parse("192.0.2.1");
