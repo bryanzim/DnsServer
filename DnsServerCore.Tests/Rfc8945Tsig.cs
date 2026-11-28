@@ -23,6 +23,34 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task ValidSignedQueryReturnsASignedNoError()
+        {
+            const string zone = "tsig-ok.example";
+            const string keyName = "ok-key.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.93")));
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                DnsDatagram signed = Read(Write(Query("www." + zone).SignRequest(key, 300)));
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(signed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                Assert.True(response.IsSigned);
+                Assert.Equal(DnsTsigError.NoError, response.TsigError);
+                Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.A, "www." + zone));
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
+        }
+
+        [Fact]
         public async Task UnknownTsigKeyIsBadKey()
         {
             const string zone = "tsig-badkey.example";
@@ -125,9 +153,9 @@ namespace DnsServerCore.Tests
                 return DnsDatagram.ReadFrom(stream);
         }
 
-        static DnsDatagram Query(string zone)
+        static DnsDatagram Query(string name)
         {
-            return new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.A, DnsClass.IN)]);
+            return new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)]);
         }
 
         static byte[] ComputeRequestMac(DnsDatagram request, TsigKey key, ulong timeSigned, ushort fudge)
