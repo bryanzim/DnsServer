@@ -1,0 +1,51 @@
+using System.Net;
+using System.Threading.Tasks;
+using TechnitiumLibrary.Net.Dns;
+using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
+using TechnitiumLibrary.Net.Dns.ResourceRecords;
+using Xunit;
+
+namespace DnsServerCore.Tests
+{
+    // RFC 4035: CD from the request is copied into the response
+    // https://www.rfc-editor.org/rfc/rfc4035
+    public sealed class CheckingDisabledEcho : IClassFixture<DnsServerFixture>
+    {
+        readonly DnsServerFixture _dns;
+
+        public CheckingDisabledEcho(DnsServerFixture dns)
+        {
+            _dns = dns;
+        }
+
+        [Fact]
+        public async Task AuthoritativeAnswerEchoesCheckingDisabled()
+        {
+            const string zone = "cd-echo.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.91")));
+
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("www." + zone, DnsResourceRecordType.A, DnsClass.IN)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+            Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.A, "www." + zone));
+        }
+
+        [Fact]
+        public async Task AuthoritativeNodataEchoesCheckingDisabled()
+        {
+            const string zone = "cd-nodata.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.92")));
+
+            DnsDatagram request = new DnsDatagram(2, false, DnsOpcode.StandardQuery, false, false, false, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("www." + zone, DnsResourceRecordType.AAAA, DnsClass.IN)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+            Assert.Empty(response.Answer);
+        }
+    }
+}
