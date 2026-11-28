@@ -2184,6 +2184,30 @@ namespace DnsServerCore.Dns
             return request.Identifier == 0;
         }
 
+        //RFC 8484 / HTTP content negotiation: treat common Accept forms as DoH-capable
+        internal static bool AcceptsDnsMessageMediaType(string accept)
+        {
+            if (string.IsNullOrEmpty(accept))
+                return true;
+
+            foreach (string mediaType in accept.Split(','))
+            {
+                string type = mediaType.Trim();
+                int semicolon = type.IndexOf(';');
+                if (semicolon >= 0)
+                    type = type.Substring(0, semicolon).Trim();
+
+                if (type.Equals("application/dns-message", StringComparison.OrdinalIgnoreCase)
+                    || type.Equals("*/*", StringComparison.OrdinalIgnoreCase)
+                    || type.Equals("application/*", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
         internal static DnsDatagram CreateIxfrUdpOverflowResponse(DnsDatagram request, DnsDatagram oversizedResponse, ushort udpPayloadSize)
         {
@@ -2805,35 +2829,15 @@ namespace DnsServerCore.Dns
                 switch (request.Method)
                 {
                     case "GET":
-                        if (_enableDnsOverHttpHelpRedirect)
+                        string dnsRequestBase64Url = request.Query["dns"];
+
+                        //RFC 8484 §4.1: a valid dns= query must not be redirected away for Accept quirks
+                        if (_enableDnsOverHttpHelpRedirect && string.IsNullOrEmpty(dnsRequestBase64Url) && !AcceptsDnsMessageMediaType(request.Headers.Accept))
                         {
-                            bool acceptsDoH = false;
-
-                            string requestAccept = request.Headers.Accept;
-                            if (string.IsNullOrEmpty(requestAccept))
-                            {
-                                acceptsDoH = true;
-                            }
-                            else
-                            {
-                                foreach (string mediaType in requestAccept.Split(','))
-                                {
-                                    if (mediaType.Equals("application/dns-message", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        acceptsDoH = true;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (!acceptsDoH)
-                            {
-                                response.Redirect((request.IsHttps ? "https://" : "http://") + request.Headers.Host);
-                                return;
-                            }
+                            response.Redirect((request.IsHttps ? "https://" : "http://") + request.Headers.Host);
+                            return;
                         }
 
-                        string dnsRequestBase64Url = request.Query["dns"];
                         if (string.IsNullOrEmpty(dnsRequestBase64Url))
                         {
                             response.StatusCode = 400;
