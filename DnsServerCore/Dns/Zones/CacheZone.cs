@@ -404,7 +404,7 @@ namespace DnsServerCore.Dns.Zones
             return count;
         }
 
-        public IReadOnlyList<DnsResourceRecord> QueryRecords(DnsResourceRecordType type, bool serveStale, bool skipSpecialCacheRecord, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet)
+        public IReadOnlyList<DnsResourceRecord> QueryRecords(DnsResourceRecordType type, bool serveStale, bool skipSpecialCacheRecord, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet, bool dnssecOk = false)
         {
             ConcurrentDictionary<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entries;
 
@@ -491,8 +491,14 @@ namespace DnsServerCore.Dns.Zones
                                     continue;
                             }
 
-                            if (ValidateRRSet(entry.Value, serveStale, true).Count > 0)
+                            IReadOnlyList<DnsResourceRecord> rrset = ValidateRRSet(entry.Value, serveStale, true);
+                            if (rrset.Count > 0)
+                            {
+                                if (dnssecOk)
+                                    return rrset; //under DO, one real RRset (RRSIG attached by CacheZoneManager)
+
                                 return [new DnsResourceRecord(_name, DnsResourceRecordType.HINFO, DnsClass.IN, 3600, new DnsHINFORecordData("RFC8482", ""))];
+                            }
                         }
 
                         return [];

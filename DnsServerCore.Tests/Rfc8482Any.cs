@@ -122,6 +122,33 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void CachedDnssecAwareAnyReturnsOneRealRrsetInsteadOfHinfo()
+        {
+            const string name = "www.any-cache-do.example";
+            DnsResourceRecord a = new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.84")));
+            DnsResourceRecord aaaa = new DnsResourceRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN, 300, new DnsAAAARecordData(IPAddress.Parse("2001:db8::84")));
+            _dns.Server.CacheZoneManager.CacheResponse(new DnsDatagram(0, true, DnsOpcode.StandardQuery, false, false, false, true, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)], [a, aaaa]));
+
+            bool previous = _dns.Server.DnssecValidation;
+            try
+            {
+                _dns.Server.DnssecValidation = true;
+                DnsDatagram cached = _dns.Server.CacheZoneManager.Query(new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.ANY, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK), false);
+
+                Assert.NotNull(cached);
+                Assert.Equal(DnsResponseCode.NoError, cached.RCODE);
+                Assert.DoesNotContain(cached.Answer, record => record.Type == DnsResourceRecordType.HINFO);
+                Assert.Contains(cached.Answer, record => (record.Type == DnsResourceRecordType.A) || (record.Type == DnsResourceRecordType.AAAA));
+                int dataTypes = cached.Answer.Count(record => (record.Type != DnsResourceRecordType.RRSIG) && (record.Type != DnsResourceRecordType.NSEC) && (record.Type != DnsResourceRecordType.NSEC3));
+                Assert.Equal(1, dataTypes);
+            }
+            finally
+            {
+                _dns.Server.DnssecValidation = previous;
+            }
+        }
+
+        [Fact]
         public async Task DnssecAwareAnyReturnsOneSignedRrsetInsteadOfUnsignedHinfo()
         {
             const string zone = "any-dnssec.example";
