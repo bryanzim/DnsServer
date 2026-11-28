@@ -2068,26 +2068,34 @@ namespace DnsServerCore.Dns
 
                 if ((response.NextDatagram is not null) && response.IsZoneTransfer)
                 {
-                    //a split zone transfer is more than one message; the first chunk can still compress into this buffer
-                    DnsDatagram truncatedResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
-
-                    if (response.IsSigned)
+                    if ((response.Question.Count > 0) && (response.Question[0].Type == DnsResourceRecordType.IXFR))
                     {
-                        try
-                        {
-                            truncatedResponse = truncatedResponse.SignResponse(request, _tsigKeys);
-                        }
-                        catch (NotSupportedException)
-                        {
-                            //the signed truncation does not fit; send it unsigned
-                        }
-                        catch (InvalidOperationException)
-                        {
-                            //the signed truncation does not fit; send it unsigned
-                        }
+                        //RFC 1995: multi-message IXFR over UDP → single SOA of the current version
+                        response = CreateIxfrUdpOverflowResponse(request, response, _udpPayloadSize);
                     }
+                    else
+                    {
+                        //a split zone transfer is more than one message; the first chunk can still compress into this buffer
+                        DnsDatagram truncatedResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
 
-                    response = truncatedResponse;
+                        if (response.IsSigned)
+                        {
+                            try
+                            {
+                                truncatedResponse = truncatedResponse.SignResponse(request, _tsigKeys);
+                            }
+                            catch (NotSupportedException)
+                            {
+                                //the signed truncation does not fit; send it unsigned
+                            }
+                            catch (InvalidOperationException)
+                            {
+                                //the signed truncation does not fit; send it unsigned
+                            }
+                        }
+
+                        response = truncatedResponse;
+                    }
                 }
 
                 using (MemoryStream sendBufferStream = new MemoryStream(sendBuffer, 0, sendBufferSize))
@@ -2144,8 +2152,8 @@ namespace DnsServerCore.Dns
                                     break;
 
                                 case DnsResourceRecordType.IXFR:
-                                    //a single SOA means the zone is already current, so set TC and send no answer; the client retries the difference over TCP
-                                    response = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
+                                    //RFC 1995 §2/§7: UDP IXFR that does not fit → single SOA of the current version (client falls back to TCP)
+                                    response = CreateIxfrUdpOverflowResponse(request, response, _udpPayloadSize);
                                     break;
 
                                 default:
@@ -2182,6 +2190,29 @@ namespace DnsServerCore.Dns
                 if (sendBuffer is not null)
                     ArrayPool<byte>.Shared.Return(sendBuffer);
             }
+        }
+
+        //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
+        internal static DnsDatagram CreateIxfrUdpOverflowResponse(DnsDatagram request, DnsDatagram oversizedResponse, ushort udpPayloadSize)
+        {
+            DnsResourceRecord currentSoa = null;
+
+            if (oversizedResponse?.Answer is not null)
+            {
+                foreach (DnsResourceRecord record in oversizedResponse.Answer)
+                {
+                    if (record.Type == DnsResourceRecordType.SOA)
+                    {
+                        currentSoa = record;
+                        break;
+                    }
+                }
+            }
+
+            IReadOnlyList<DnsResourceRecord> answer = currentSoa is null ? null : [currentSoa];
+            ushort payload = request.EDNS is null ? ushort.MinValue : udpPayloadSize;
+
+            return new DnsDatagram(request.Identifier, true, request.OPCODE, oversizedResponse.AuthoritativeAnswer, false, request.RecursionDesired, oversizedResponse.RecursionAvailable, oversizedResponse.AuthenticData, request.CheckingDisabled, oversizedResponse.RCODE, request.Question, answer, null, null, payload) { Tag = DnsServerResponseType.Authoritative };
         }
 
         private async Task AcceptConnectionAsync(Socket tcpListener, DnsTransportProtocol protocol)
