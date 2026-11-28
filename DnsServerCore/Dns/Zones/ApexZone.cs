@@ -877,10 +877,10 @@ namespace DnsServerCore.Dns.Zones
                 }
             }
 
-            //default
+            //default — RFC 2136 §3.4.2.2 / RFC 1982: use the update serial only when it is greater
             uint serial = oldSerial;
 
-            if (updateSerial > serial)
+            if (DnsSOARecordData.IsZoneUpdateAvailable(serial, updateSerial))
                 serial = updateSerial;
             else if (serial < uint.MaxValue)
                 serial++;

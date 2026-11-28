@@ -187,6 +187,43 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task SoaUpdateUsesSequenceSpaceArithmeticForANewerSerial()
+        {
+            const string zone = "soa-wrap-update.example";
+            _dns.CreateZone(zone).Update = AuthZoneUpdate.Allow;
+
+            DnsResourceRecord current = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
+            DnsSOARecordData currentSoa = (DnsSOARecordData)current.RDATA;
+            DnsSOARecordData wrapped = new DnsSOARecordData(currentSoa.PrimaryNameServer, currentSoa.ResponsiblePerson, 0xfffffff0u, currentSoa.Refresh, currentSoa.Retry, currentSoa.Expire, currentSoa.Minimum);
+            _dns.Server.AuthZoneManager.SetRecords(zone, [DnsTest.Record(zone, DnsResourceRecordType.SOA, DnsClass.IN, current.TTL, wrapped)]);
+
+            DnsSOARecordData updateSoa = new DnsSOARecordData(currentSoa.PrimaryNameServer, currentSoa.ResponsiblePerson, 0x10u, currentSoa.Refresh, currentSoa.Retry, currentSoa.Expire, currentSoa.Minimum);
+            DnsDatagram response = await _dns.QueryAsync(Update(zone, null, DnsTest.Record(zone, DnsResourceRecordType.SOA, DnsClass.IN, current.TTL, updateSoa)));
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.Equal(0x10u, ((DnsSOARecordData)_dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0].RDATA).Serial);
+        }
+
+        [Fact]
+        public async Task SoaUpdateIgnoresASerialThatIsNotGreaterAndIncrements()
+        {
+            const string zone = "soa-ignore-serial.example";
+            _dns.CreateZone(zone).Update = AuthZoneUpdate.Allow;
+
+            DnsResourceRecord current = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
+            DnsSOARecordData currentSoa = (DnsSOARecordData)current.RDATA;
+            uint serial = currentSoa.Serial;
+            DnsSOARecordData stale = new DnsSOARecordData(currentSoa.PrimaryNameServer, currentSoa.ResponsiblePerson, serial == 0 ? uint.MaxValue : serial - 1u, 1800, currentSoa.Retry, currentSoa.Expire, currentSoa.Minimum);
+            DnsDatagram response = await _dns.QueryAsync(Update(zone, null, DnsTest.Record(zone, DnsResourceRecordType.SOA, DnsClass.IN, current.TTL, stale)));
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+
+            DnsSOARecordData after = (DnsSOARecordData)_dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0].RDATA;
+            Assert.Equal(serial + 1u, after.Serial);
+            Assert.Equal(1800u, after.Refresh);
+        }
+
+        [Fact]
         public async Task DnameBesideACnameIsYxRrSet()
         {
             const string zone = "dname-cname-update.example";
