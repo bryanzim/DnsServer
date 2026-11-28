@@ -115,6 +115,21 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task CookieOnlyQueryWithNoQuestionReturnsNoErrorAndAServerCookie()
+        {
+            byte[] clientCookie = [81, 82, 83, 84, 85, 86, 87, 88];
+            DnsDatagram request = new DnsDatagram(9, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [], udpPayloadSize: 1232, options: [CookieOption(clientCookie)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.Empty(response.Answer);
+            byte[] option = FindCookie(response);
+            Assert.NotNull(option);
+            Assert.Equal(clientCookie, option.AsSpan(0, 8).ToArray());
+            Assert.True(option.Length > 8);
+        }
+
+        [Fact]
         public async Task BadCookieOverUdpProxyIsBadCookie()
         {
             const string zone = "udp-proxy-bad-cookie.example";
