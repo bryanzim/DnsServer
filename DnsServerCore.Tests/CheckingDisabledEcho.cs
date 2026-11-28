@@ -126,6 +126,33 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task UpdateAnswerEchoesCheckingDisabled()
+        {
+            const string zone = "cd-update.example";
+            _dns.CreateZone(zone).Update = AuthZoneUpdate.Allow;
+
+            DnsResourceRecord update = new DnsResourceRecord("www." + zone, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.93")));
+            DnsDatagram request = DnsTest.RoundTrip(new DnsDatagram(8, false, DnsOpcode.Update, false, false, false, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)], null, [update]));
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+        }
+
+        [Fact]
+        public async Task NotifyRefusedEchoesCheckingDisabled()
+        {
+            const string zone = "cd-notify.example";
+            _dns.CreateZone(zone); // primary refuses NOTIFY
+
+            DnsDatagram request = new DnsDatagram(9, false, DnsOpcode.Notify, false, false, false, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.Refused, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+        }
+
+        [Fact]
         public async Task BlockedCnameTargetEchoesCheckingDisabled()
         {
             const string zone = "cd-cname-block.example";
