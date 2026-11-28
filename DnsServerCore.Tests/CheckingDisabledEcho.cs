@@ -83,6 +83,28 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task AxfrForUnknownZoneEchoesCheckingDisabled()
+        {
+            DnsDatagram request = new DnsDatagram(8, false, DnsOpcode.StandardQuery, false, false, false, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("missing-cd-axfr.example", DnsResourceRecordType.AXFR, DnsClass.IN)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tcp, true);
+
+            Assert.Equal(DnsResponseCode.Refused, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+        }
+
+        [Fact]
+        public void LocallyServedNonExistentZoneEchoesCheckingDisabledAndRd()
+        {
+            DnsDatagram request = new DnsDatagram(9, false, DnsOpcode.StandardQuery, false, false, false, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("test.invalid", DnsResourceRecordType.A, DnsClass.IN)]);
+            DnsDatagram response = _dns.Server.SpecialZoneManager.Query(request);
+
+            Assert.NotNull(response);
+            Assert.Equal(DnsResponseCode.NxDomain, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+            Assert.False(response.RecursionDesired);
+        }
+
+        [Fact]
         public async Task BlockedAnswerEchoesCheckingDisabled()
         {
             const string name = "ads.cd-block.example";
