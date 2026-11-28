@@ -1,0 +1,140 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Reflection;
+using System.Threading.Tasks;
+using TechnitiumLibrary.Net.Dns;
+using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
+using TechnitiumLibrary.Net.Dns.ResourceRecords;
+using Xunit;
+
+namespace DnsServerCore.Tests
+{
+    // RFC 8945: Secret Key Transaction Authentication for DNS (TSIG)
+    // https://www.rfc-editor.org/rfc/rfc8945
+    public sealed class Rfc8945Tsig : IClassFixture<DnsServerFixture>
+    {
+        readonly DnsServerFixture _dns;
+
+        public Rfc8945Tsig(DnsServerFixture dns)
+        {
+            _dns = dns;
+        }
+
+        [Fact]
+        public async Task UnknownTsigKeyIsBadKey()
+        {
+            const string zone = "tsig-badkey.example";
+            _dns.CreateZone(zone);
+
+            TsigKey clientKey = new TsigKey("unknown-key.example", Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["server-key.example"] = new TsigKey("server-key.example", Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256)
+            };
+
+            try
+            {
+                DnsDatagram signed = Query(zone).SignRequest(clientKey, 300);
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(signed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
+                Assert.Equal(DnsTsigError.BADKEY, response.TsigError);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
+        }
+
+        [Fact]
+        public async Task TamperedTsigMacIsBadSig()
+        {
+            const string zone = "tsig-badsig.example";
+            const string keyName = "badsig-key.example";
+            _dns.CreateZone(zone);
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                byte[] wire = Write(Query(zone).SignRequest(key, 300));
+                wire[wire.Length - 7] ^= 0xff;
+                DnsDatagram tampered = Read(wire);
+
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(tampered, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
+                Assert.Equal(DnsTsigError.BADSIG, response.TsigError);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
+        }
+
+        [Fact]
+        public async Task ExpiredTsigTimeIsBadTime()
+        {
+            const string zone = "tsig-badtime.example";
+            const string keyName = "badtime-key.example";
+            _dns.CreateZone(zone);
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                DnsDatagram request = Query(zone);
+                ulong oldTime = (ulong)(DateTime.UtcNow.AddHours(-2) - DateTime.UnixEpoch).TotalSeconds;
+                byte[] mac = ComputeRequestMac(request, key, oldTime, 300);
+                DnsDatagram signed = new DnsDatagram(request.Identifier, false, request.OPCODE, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, null, null, [
+                    new DnsResourceRecord(key.KeyName, DnsResourceRecordType.TSIG, DnsClass.ANY, 0, new DnsTSIGRecordData(key.AlgorithmName, oldTime, 300, mac, request.Identifier, DnsTsigError.NoError, Array.Empty<byte>()))
+                ]);
+                DnsDatagram parsed = Read(Write(signed));
+
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(parsed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
+                Assert.Equal(DnsTsigError.BADTIME, response.TsigError);
+                Assert.True(response.IsSigned);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
+        }
+
+        static byte[] Write(DnsDatagram message)
+        {
+            using (MemoryStream stream = new MemoryStream())
+            {
+                message.WriteTo(stream);
+                return stream.ToArray();
+            }
+        }
+
+        static DnsDatagram Read(byte[] wire)
+        {
+            using (MemoryStream stream = new MemoryStream(wire))
+                return DnsDatagram.ReadFrom(stream);
+        }
+
+        static DnsDatagram Query(string zone)
+        {
+            return new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.A, DnsClass.IN)]);
+        }
+
+        static byte[] ComputeRequestMac(DnsDatagram request, TsigKey key, ulong timeSigned, ushort fudge)
+        {
+            MethodInfo method = typeof(DnsDatagram).GetMethod("ComputeTsigRequestMac", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(method);
+            return Assert.IsType<byte[]>(method.Invoke(request, [key.KeyName, key.AlgorithmName, timeSigned, fudge, DnsTsigError.NoError, Array.Empty<byte>(), key.SharedSecret, 0]));
+        }
+    }
+}
