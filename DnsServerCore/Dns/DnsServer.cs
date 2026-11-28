@@ -2208,6 +2208,82 @@ namespace DnsServerCore.Dns
             return false;
         }
 
+        //RFC 8467 recommends 468-octet response padding blocks on encrypted transports
+        internal const int EdnsResponsePaddingBlockSize = 468;
+
+        internal static bool IsEncryptedDnsTransport(DnsTransportProtocol protocol)
+        {
+            switch (protocol)
+            {
+                case DnsTransportProtocol.Tls:
+                case DnsTransportProtocol.Https:
+                case DnsTransportProtocol.HttpsJson:
+                case DnsTransportProtocol.Quic:
+                    return true;
+
+                default:
+                    return false;
+            }
+        }
+
+        internal static bool RequestHasPaddingOption(DnsDatagram request)
+        {
+            if (request.EDNS?.Options is null)
+                return false;
+
+            foreach (EDnsOption option in request.EDNS.Options)
+            {
+                if (option.Code == EDnsOptionCode.PADDING)
+                    return true;
+            }
+
+            return false;
+        }
+
+        //messageSize is the on-the-wire size before the Padding option is added
+        internal static int GetEdnsPaddingLength(int messageSize, int blockSize = EdnsResponsePaddingBlockSize)
+        {
+            if (blockSize <= 4)
+                throw new ArgumentOutOfRangeException(nameof(blockSize));
+
+            const int optionHeader = 4;
+            int remainder = (messageSize + optionHeader) % blockSize;
+            if (remainder == 0)
+                return 0;
+
+            return blockSize - remainder;
+        }
+
+        internal static DnsDatagram EnsureEdnsResponsePadding(DnsDatagram response, int blockSize = EdnsResponsePaddingBlockSize)
+        {
+            if (response.EDNS is null)
+                return response;
+
+            int size;
+            using (MemoryStream stream = new MemoryStream())
+            {
+                response.WriteTo(stream);
+                size = (int)stream.Length;
+            }
+
+            int padLength = GetEdnsPaddingLength(size, blockSize);
+            List<EDnsOption> options = new List<EDnsOption>();
+
+            if (response.EDNS.Options is not null)
+            {
+                foreach (EDnsOption option in response.EDNS.Options)
+                {
+                    if (option.Code == EDnsOptionCode.PADDING)
+                        continue;
+
+                    options.Add(option);
+                }
+            }
+
+            options.Add(new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[padLength])));
+            return response.CloneWithEDnsOptions(options);
+        }
+
         //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
         internal static DnsDatagram CreateIxfrUdpOverflowResponse(DnsDatagram request, DnsDatagram oversizedResponse, ushort udpPayloadSize)
         {
@@ -3144,7 +3220,7 @@ namespace DnsServerCore.Dns
             {
                 foreach (EDnsOption option in response.EDNS.Options)
                 {
-                    if (option.Code == EDnsOptionCode.COOKIE)
+                    if ((option.Code == EDnsOptionCode.COOKIE) || (option.Code == EDnsOptionCode.PADDING))
                         continue;
 
                     options.Add(option);
@@ -3164,20 +3240,33 @@ namespace DnsServerCore.Dns
             //RFC 3225: echo DO from the query; do not inherit a cleared DO from unsigned/app replies
             EDnsHeaderFlags ednsFlags = request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None;
 
+            DnsDatagram ednsResponse;
+
             if (response.EDNS is not null)
-                return response.CloneWithEDnsOptions(udpPayloadSize, response.EDNS.ExtendedRCODE, response.EDNS.Version, ednsFlags, finalOptions);
+            {
+                ednsResponse = response.CloneWithEDnsOptions(udpPayloadSize, response.EDNS.ExtendedRCODE, response.EDNS.Version, ednsFlags, finalOptions);
+            }
+            else if (response.Additional.Count == 0)
+            {
+                ednsResponse = response.Clone(null, null, [DnsDatagramEdns.GetOPTFor(udpPayloadSize, response.RCODE, 0, ednsFlags, finalOptions)]);
+            }
+            else
+            {
+                DnsResourceRecord[] newAdditional = new DnsResourceRecord[response.Additional.Count + 1];
 
-            if (response.Additional.Count == 0)
-                return response.Clone(null, null, [DnsDatagramEdns.GetOPTFor(udpPayloadSize, response.RCODE, 0, ednsFlags, finalOptions)]);
+                for (int i = 0; i < response.Additional.Count; i++)
+                    newAdditional[i] = response.Additional[i];
 
-            DnsResourceRecord[] newAdditional = new DnsResourceRecord[response.Additional.Count + 1];
+                newAdditional[response.Additional.Count] = DnsDatagramEdns.GetOPTFor(udpPayloadSize, response.RCODE, 0, ednsFlags, finalOptions);
 
-            for (int i = 0; i < response.Additional.Count; i++)
-                newAdditional[i] = response.Additional[i];
+                ednsResponse = response.Clone(null, null, newAdditional);
+            }
 
-            newAdditional[response.Additional.Count] = DnsDatagramEdns.GetOPTFor(udpPayloadSize, response.RCODE, 0, ednsFlags, finalOptions);
+            //RFC 7830 §4 / RFC 8467: pad responses when the query was padded on encrypted transports
+            if (RequestHasPaddingOption(request) && IsEncryptedDnsTransport(protocol))
+                ednsResponse = EnsureEdnsResponsePadding(ednsResponse);
 
-            return response.Clone(null, null, newAdditional);
+            return ednsResponse;
         }
 
         static bool ContainsOption(IReadOnlyList<EDnsOption> options, EDnsOptionCode code)
