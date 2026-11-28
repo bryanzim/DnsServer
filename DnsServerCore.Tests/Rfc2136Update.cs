@@ -94,6 +94,8 @@ namespace DnsServerCore.Tests
             DnsResourceRecord prerequisite = DnsTest.Record(name, DnsResourceRecordType.AAAA, DnsClass.ANY, 0, new DnsUnknownRecordData([]));
             DnsDatagram response = await _dns.QueryAsync(Update(zone, prerequisite, AddA(name, "192.0.2.35")));
 
+            Assert.Equal(DnsResponseCode.NXRRSet, response.RCODE);
+
             DnsDatagram lookup = await _dns.QueryAsync(name, DnsResourceRecordType.A);
             Assert.Equal(IPAddress.Parse("192.0.2.34"), ((DnsARecordData)DnsTest.Find(lookup.Answer, DnsResourceRecordType.A, name).RDATA).Address);
         }
