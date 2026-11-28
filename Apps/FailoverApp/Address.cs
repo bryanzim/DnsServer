@@ -66,6 +66,26 @@ namespace Failover
 
         #region private
 
+        //Wildcard APP records must not key HTTP(S) health monitors on the query name:
+        //each unique qname would spawn a long-lived monitor and let clients steer Host/path.
+        internal static string GetHealthCheckHost(string questionName, string appRecordName)
+        {
+            if (appRecordName.StartsWith("*.", StringComparison.Ordinal))
+                return appRecordName.Substring(2);
+
+            return questionName;
+        }
+
+        internal static Uri BuildDefaultHealthCheckUrl(bool https, string questionName, string appRecordName)
+        {
+            string host = GetHealthCheckHost(questionName, appRecordName);
+
+            if (https)
+                return new Uri("https://" + host);
+
+            return new Uri("http://" + host);
+        }
+
         private void GetAnswers(JsonElement jsonAddresses, DnsQuestionRecord question, uint appRecordTtl, string healthCheck, Uri? healthCheckUrl, List<DnsResourceRecord> answers)
         {
             switch (question.Type)
@@ -188,10 +208,7 @@ namespace Failover
                             }
                             else
                             {
-                                if (hc.Type == HealthCheckType.Https)
-                                    healthCheckUrl = new Uri("https://" + question.Name);
-                                else
-                                    healthCheckUrl = new Uri("http://" + question.Name);
+                                healthCheckUrl = BuildDefaultHealthCheckUrl(hc.Type == HealthCheckType.Https, question.Name, appRecordName);
                             }
                         }
 
@@ -272,10 +289,7 @@ namespace Failover
                             }
                             else
                             {
-                                if (hc.Type == HealthCheckType.Https)
-                                    healthCheckUrl = new Uri("https://" + question.Name);
-                                else
-                                    healthCheckUrl = new Uri("http://" + question.Name);
+                                healthCheckUrl = BuildDefaultHealthCheckUrl(hc.Type == HealthCheckType.Https, question.Name, appRecordName);
                             }
                         }
 

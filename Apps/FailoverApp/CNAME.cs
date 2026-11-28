@@ -148,10 +148,7 @@ namespace Failover
                 }
                 else
                 {
-                    if (hc.Type == HealthCheckType.Https)
-                        healthCheckUrl = new Uri("https://" + question.Name);
-                    else
-                        healthCheckUrl = new Uri("http://" + question.Name);
+                    healthCheckUrl = Address.BuildDefaultHealthCheckUrl(hc.Type == HealthCheckType.Https, question.Name, appRecordName);
                 }
             }
 
