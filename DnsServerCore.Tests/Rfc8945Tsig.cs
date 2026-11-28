@@ -1,3 +1,4 @@
+using DnsServerCore.Dns.Zones;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -138,6 +139,49 @@ namespace DnsServerCore.Tests
             }
         }
 
+        [Fact]
+        public async Task MultiMessageAxfrMacChainVerifies()
+        {
+            const string zone = "tsig-axfr-chain.example";
+            const string keyName = "axfr-chain-key.example";
+            AuthZoneInfo info = _dns.CreateZone(zone);
+            info.ZoneTransfer = AuthZoneTransfer.Allow;
+            info.ApexZone.ZoneTransferTsigKeyNames = new HashSet<string> { keyName };
+
+            for (int i = 0; i < 80; i++)
+                _dns.Add(zone, "h" + i + "." + zone, DnsResourceRecordType.TXT, new DnsTXTRecordData(new string('x', 200)));
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                DnsDatagram signedRequest = Read(Write(new DnsDatagram(8, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.AXFR, DnsClass.IN)]).SignRequest(key, 300)));
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(signedRequest, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tcp, true);
+
+                Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                Assert.True(response.IsSigned);
+                Assert.NotNull(response.NextDatagram);
+                Assert.True(response.NextDatagram.IsSigned);
+
+                DnsDatagram wireResponse = RoundTripChain(response);
+                bool verified = wireResponse.VerifySignedResponse(signedRequest, key, out DnsDatagram unsigned, out bool requestFailed, out DnsResponseCode rCode, out DnsTsigError error, out _);
+
+                Assert.True(verified);
+                Assert.False(requestFailed);
+                Assert.Equal(DnsResponseCode.NoError, rCode);
+                Assert.Equal(DnsTsigError.NoError, error);
+                Assert.NotNull(unsigned.NextDatagram);
+                Assert.Equal(DnsResourceRecordType.SOA, DnsTest.AllAnswers(unsigned)[0].Type);
+                Assert.Equal(DnsResourceRecordType.SOA, DnsTest.AllAnswers(unsigned)[^1].Type);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
+        }
+
         static byte[] Write(DnsDatagram message)
         {
             using (MemoryStream stream = new MemoryStream())
@@ -163,6 +207,25 @@ namespace DnsServerCore.Tests
             MethodInfo method = typeof(DnsDatagram).GetMethod("ComputeTsigRequestMac", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.NotNull(method);
             return Assert.IsType<byte[]>(method.Invoke(request, [key.KeyName, key.AlgorithmName, timeSigned, fudge, DnsTsigError.NoError, Array.Empty<byte>(), key.SharedSecret, 0]));
+        }
+
+        static DnsDatagram RoundTripChain(DnsDatagram first)
+        {
+            DnsDatagram head = null;
+            DnsDatagram last = null;
+
+            for (DnsDatagram current = first; current is not null; current = current.NextDatagram)
+            {
+                DnsDatagram parsed = Read(Write(current));
+                if (head is null)
+                    head = parsed;
+                else
+                    last.NextDatagram = parsed;
+
+                last = parsed;
+            }
+
+            return head;
         }
     }
 }
