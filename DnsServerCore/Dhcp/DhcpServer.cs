@@ -239,6 +239,14 @@ namespace DnsServerCore.Dhcp
 
                     response.WriteTo(sendBufferStream);
 
+                    //RFC 2132 §9.10: never send a reply larger than the client's Maximum DHCP Message Size
+                    ushort clientMaximum = GetClientMaximumMessageSize(request);
+                    if (sendBufferStream.Position > clientMaximum)
+                    {
+                        _log.Write(remoteEP, "DHCP Server dropped an oversized reply (" + sendBufferStream.Position + " bytes) that exceeds the client's Maximum DHCP Message Size of " + clientMaximum + " bytes.");
+                        return;
+                    }
+
                     byte[] sendBuffer = sendBufferStream.GetBuffer();
 
                     //send dns datagram
@@ -1115,6 +1123,24 @@ namespace DnsServerCore.Dhcp
 
             Lease lease = scope.GetExistingLeaseOrOffer(request);
             return (lease is not null) && lease.Address.Equals(request.ClientIpAddress);
+        }
+
+        //RFC 2132 §9.10: default minimum is 576 when the client omits option 57
+        internal static ushort GetClientMaximumMessageSize(DhcpMessage request)
+        {
+            if ((request.MaximumDhcpMessageSize is null) || (request.MaximumDhcpMessageSize.Length < 576))
+                return 576;
+
+            return (ushort)request.MaximumDhcpMessageSize.Length;
+        }
+
+        internal static bool ReplyExceedsClientMaximum(DhcpMessage response, ushort clientMaximum)
+        {
+            using (MemoryStream stream = new MemoryStream(1024))
+            {
+                response.WriteTo(stream);
+                return stream.Position > clientMaximum;
+            }
         }
 
         internal void RemoveDnsEntries(Scope scope, Lease lease, bool force = false)
