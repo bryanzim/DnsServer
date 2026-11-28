@@ -421,6 +421,8 @@ namespace DnsServerCore.Dns.Zones
                 client.Retries = NOTIFY_RETRIES;
 
                 DnsDatagram notifyRequest = new DnsDatagram(0, false, DnsOpcode.Notify, true, false, false, false, false, false, DnsResponseCode.NoError, new DnsQuestionRecord[] { new DnsQuestionRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN) }, _entries[DnsResourceRecordType.SOA]);
+
+
                 DnsDatagram response = await client.RawResolveAsync(notifyRequest);
 
                 switch (response.RCODE)
@@ -1188,6 +1190,13 @@ namespace DnsServerCore.Dns.Zones
         public uint GetZoneSoaMinimum()
         {
             return (_entries[DnsResourceRecordType.SOA][0].RDATA as DnsSOARecordData).Minimum;
+        }
+
+        public uint GetZoneNegativeCacheTtl()
+        {
+            //RFC 2308 §3 / RFC 9077: min(SOA TTL, SOA MINIMUM) for negative answers and NSEC/NSEC3
+            DnsResourceRecord soaRecord = _entries[DnsResourceRecordType.SOA][0];
+            return Math.Min(soaRecord.OriginalTtlValue, (soaRecord.RDATA as DnsSOARecordData).Minimum);
         }
 
         public abstract string GetZoneTypeName();
