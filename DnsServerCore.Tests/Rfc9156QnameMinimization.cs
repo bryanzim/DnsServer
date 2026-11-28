@@ -154,6 +154,19 @@ namespace DnsServerCore.Tests
             }
         }
 
+        [Fact]
+        public void IntermediateMxStepStillQueriesASoAnAAnswerIsNotTheFinalMxAnswer()
+        {
+            // Documents the RFC 9156 intermediate case: MX at www.example.com with zone cut "com"
+            // queries A for example.com. That A answer must advance the cut (handled in TechnitiumLibrary),
+            // not be treated as the final MX answer.
+            DnsQuestionRecord question = new DnsQuestionRecord("www.example.com", DnsResourceRecordType.MX, DnsClass.IN);
+            SetZoneCut(question, "com");
+            Assert.Equal("example.com", GetMinimizedName(question));
+            Assert.Equal(DnsResourceRecordType.A, GetMinimizedType(question));
+            Assert.NotEqual(question.Type, GetMinimizedType(question));
+        }
+
         static void SetZoneCut(DnsQuestionRecord question, string zoneCut)
         {
             PropertyInfo property = typeof(DnsQuestionRecord).GetProperty("ZoneCut", BindingFlags.Instance | BindingFlags.NonPublic);
