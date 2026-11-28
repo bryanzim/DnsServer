@@ -2037,6 +2037,13 @@ namespace DnsServerCore.Dns
 
             try
             {
+                //QPM truncation must not answer QR=1 either — that path never reaches ProcessRequestAsync
+                if (request.IsResponse)
+                {
+                    _statsManager.QueueUpdate(null, remoteEP, protocol, null, false);
+                    return;
+                }
+
                 bool recursionAllowed = IsRecursionAllowed(remoteEP.Address, forwardedClient);
                 DnsDatagram response;
 
@@ -2969,6 +2976,10 @@ namespace DnsServerCore.Dns
 
         internal async Task<DnsDatagram> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed)
         {
+            //drop QR=1 before any reply path (FORMERR/BADCOOKIE/BADVERS/REFUSED) to avoid response-to-response loops
+            if (request.IsResponse)
+                return null;
+
             foreach (IDnsRequestController requestController in _dnsApplicationManager.DnsRequestControllers)
             {
                 try
