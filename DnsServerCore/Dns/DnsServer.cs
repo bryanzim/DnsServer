@@ -5419,6 +5419,15 @@ namespace DnsServerCore.Dns
             return new NetworkAddress(ecsAddress, prefixLength);
         }
 
+        //RFC 7871 §7.1.3/§7.3: client SourcePrefixLength must match the query; keep upstream SCOPE
+        internal static EDnsOption RebuildResponseClientSubnet(EDnsClientSubnetOptionData requestEcs, EDnsClientSubnetOptionData responseEcs)
+        {
+            ArgumentNullException.ThrowIfNull(requestEcs);
+            ArgumentNullException.ThrowIfNull(responseEcs);
+
+            return new EDnsOption(EDnsOptionCode.EDNS_CLIENT_SUBNET, new EDnsClientSubnetOptionData(requestEcs.SourcePrefixLength, responseEcs.ScopePrefixLength, requestEcs.Address));
+        }
+
         private async Task<DnsDatagram> RecursiveResolveAsync(DnsDatagram request, IPEndPoint remoteEP, IReadOnlyList<DnsResourceRecord> conditionalForwarders, bool dnssecValidation, bool cachePrefetchOperation, bool skipDnsAppAuthoritativeRequestHandlers, int clientTimeout, DnsClient.ResolverContext context)
         {
             DnsQuestionRecord question = request.Question[0];
@@ -6409,6 +6418,7 @@ namespace DnsServerCore.Dns
                     //copy EDE & ECS options
                     List<EDnsOption> newOptions = new List<EDnsOption>(response.EDNS.Options.Count + response.DnsClientExtendedErrors.Count);
                     bool foundECS = false;
+                    EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption(true);
 
                     foreach (EDnsOption option in response.EDNS.Options)
                     {
@@ -6419,20 +6429,17 @@ namespace DnsServerCore.Dns
                                 break;
 
                             case EDnsOptionCode.EDNS_CLIENT_SUBNET:
-                                if (request.GetEDnsClientSubnetOption(true) is not null)
-                                    newOptions.Add(option); //request has ECS; keep ECS in response
+                                //RFC 7871 §7.1.3/§7.3: echo the client's SourcePrefixLength; keep upstream scope
+                                if (requestECS is not null)
+                                    newOptions.Add(RebuildResponseClientSubnet(requestECS, (EDnsClientSubnetOptionData)option.Data));
 
                                 foundECS = true;
                                 break;
                         }
                     }
 
-                    if (!foundECS)
-                    {
-                        EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption(true);
-                        if (requestECS is not null)
-                            newOptions.Add(new EDnsOption(EDnsOptionCode.EDNS_CLIENT_SUBNET, new EDnsClientSubnetOptionData(requestECS.SourcePrefixLength, 0, requestECS.Address))); //request has ECS; add ECS in response
-                    }
+                    if (!foundECS && (requestECS is not null))
+                        newOptions.Add(new EDnsOption(EDnsOptionCode.EDNS_CLIENT_SUBNET, new EDnsClientSubnetOptionData(requestECS.SourcePrefixLength, 0, requestECS.Address))); //request has ECS; add ECS in response
 
                     //copy dns client extended errors as options
                     foreach (EDnsExtendedDnsErrorOptionData ee in response.DnsClientExtendedErrors)

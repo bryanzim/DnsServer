@@ -1,3 +1,4 @@
+using DnsServerCore.Dns;
 using System.Net;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
@@ -71,6 +72,21 @@ namespace DnsServerCore.Tests
             Assert.Equal(24, merged.SourcePrefixLength);
             Assert.Equal(24, merged.ScopePrefixLength);
             Assert.Equal(IPAddress.Parse("203.0.113.50"), merged.Address);
+        }
+
+        [Fact]
+        public void RecursiveAnswerRebuildsClientSourcePrefixLengthFromTheRequest()
+        {
+            // After SelectClientSubnet caps /32→/24 upstream, the recursive reply still has SOURCE=24.
+            // The client asked for SOURCE=32; RFC 7871 §7.3 requires echoing that SOURCE with upstream SCOPE.
+            EDnsClientSubnetOptionData requestEcs = new EDnsClientSubnetOptionData(32, 0, IPAddress.Parse("203.0.113.50"));
+            EDnsClientSubnetOptionData upstreamEcs = new EDnsClientSubnetOptionData(24, 24, IPAddress.Parse("203.0.113.0"));
+
+            EDnsClientSubnetOptionData rebuilt = Assert.IsType<EDnsClientSubnetOptionData>(DnsServer.RebuildResponseClientSubnet(requestEcs, upstreamEcs).Data);
+
+            Assert.Equal(32, rebuilt.SourcePrefixLength);
+            Assert.Equal(24, rebuilt.ScopePrefixLength);
+            Assert.Equal(IPAddress.Parse("203.0.113.50"), rebuilt.Address);
         }
 
         void Cache(string name, string client, string answer)
