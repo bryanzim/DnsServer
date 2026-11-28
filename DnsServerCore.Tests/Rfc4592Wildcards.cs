@@ -1,5 +1,6 @@
 using System.Net;
 using System.Threading.Tasks;
+using DnsServerCore.Dns.Dnssec;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
@@ -127,6 +128,32 @@ namespace DnsServerCore.Tests
             Assert.True(response.AuthoritativeAnswer, DnsTest.Describe(response));
             Assert.Empty(response.Answer);
             Assert.NotNull(DnsTest.Find(response.Authority, DnsResourceRecordType.SOA, zone));
+        }
+
+        [Fact]
+        public async Task SignedWildcardSynthesisIncludesRrSigUnderDo()
+        {
+            const string zone = "signed-wild.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "*." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.28")));
+            Sign(zone);
+
+            DnsDatagram response = await _dns.QueryAsync("www." + zone, DnsResourceRecordType.A, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.True(response.AuthoritativeAnswer, DnsTest.Describe(response));
+            DnsResourceRecord answer = DnsTest.Find(response.Answer, DnsResourceRecordType.A, "www." + zone);
+            Assert.NotNull(answer);
+            Assert.Equal(IPAddress.Parse("192.0.2.28"), ((DnsARecordData)answer.RDATA).Address);
+            Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.RRSIG, "www." + zone));
+            Assert.True(DnsTest.ContainsType(response.Authority, DnsResourceRecordType.NSEC) || DnsTest.ContainsType(response.Authority, DnsResourceRecordType.NSEC3), DnsTest.Describe(response));
+        }
+
+        void Sign(string zone)
+        {
+            DnssecPrivateKey ksk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.KeySigningKey);
+            DnssecPrivateKey zsk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.ZoneSigningKey);
+            _dns.Server.AuthZoneManager.SignPrimaryZone(zone, ksk, zsk, 3600, false);
         }
     }
 }
