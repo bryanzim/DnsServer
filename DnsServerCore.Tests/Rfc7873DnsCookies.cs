@@ -1,0 +1,149 @@
+using System;
+using System.Net;
+using System.Threading.Tasks;
+using DnsServerCore.Dns;
+using TechnitiumLibrary.Net.Dns;
+using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
+using TechnitiumLibrary.Net.Dns.EDnsOptions;
+using TechnitiumLibrary.Net.Dns.ResourceRecords;
+using Xunit;
+
+namespace DnsServerCore.Tests
+{
+    // RFC 7877 / RFC 9018 DNS Cookies
+    // https://www.rfc-editor.org/rfc/rfc7873
+    // https://www.rfc-editor.org/rfc/rfc9018
+    public sealed class Rfc7873DnsCookies : IClassFixture<DnsServerFixture>
+    {
+        readonly DnsServerFixture _dns;
+
+        public Rfc7873DnsCookies(DnsServerFixture dns)
+        {
+            _dns = dns;
+        }
+
+        [Fact]
+        public async Task ClientCookieReceivesAServerCookie()
+        {
+            const string zone = "cookie.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.70")));
+
+            byte[] clientCookie = [1, 2, 3, 4, 5, 6, 7, 8];
+            DnsDatagram request = Query("www." + zone, CookieOption(clientCookie));
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            byte[] option = FindCookie(response);
+            Assert.NotNull(option);
+            Assert.True(option.Length > 8);
+            Assert.Equal(clientCookie, option.AsSpan(0, 8).ToArray());
+        }
+
+        [Fact]
+        public async Task InvalidServerCookieIsBadCookie()
+        {
+            const string zone = "bad-cookie.example";
+            _dns.CreateZone(zone);
+
+            byte[] clientCookie = [9, 8, 7, 6, 5, 4, 3, 2];
+            byte[] bogusServer = new byte[20];
+            bogousFill(bogusServer);
+            DnsDatagram request = Query(zone, CookieOption(Concat(clientCookie, bogusServer)));
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.BADCOOKIE, response.RCODE);
+            byte[] option = FindCookie(response);
+            Assert.NotNull(option);
+            Assert.Equal(clientCookie, option.AsSpan(0, 8).ToArray());
+            Assert.True(option.Length > 8);
+        }
+
+        [Fact]
+        public async Task ValidServerCookieIsAccepted()
+        {
+            const string zone = "good-cookie.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.71")));
+
+            byte[] clientCookie = [11, 12, 13, 14, 15, 16, 17, 18];
+            DnsDatagram first = await _dns.Server.ProcessRequestAsync(Query("www." + zone, CookieOption(clientCookie)), new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+            byte[] issued = FindCookie(first);
+            Assert.NotNull(issued);
+
+            DnsDatagram second = await _dns.Server.ProcessRequestAsync(Query("www." + zone, CookieOption(issued)), new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, second.RCODE);
+            Assert.NotNull(DnsTest.Find(second.Answer, DnsResourceRecordType.A, "www." + zone));
+            Assert.NotEqual(DnsResponseCode.BADCOOKIE, second.RCODE);
+        }
+
+        [Fact]
+        public async Task MalformedCookieIsFormatError()
+        {
+            const string zone = "malformed-cookie.example";
+            _dns.CreateZone(zone);
+
+            DnsDatagram request = Query(zone, new EDnsOption(EDnsOptionCode.COOKIE, new EDnsUnknownOptionData([1, 2, 3])));
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.FormatError, response.RCODE);
+        }
+
+        [Fact]
+        public void ServerCookieIsBoundToTheClientAddress()
+        {
+            byte[] secret = new byte[16];
+            for (int i = 0; i < secret.Length; i++)
+                secret[i] = (byte)i;
+
+            byte[] clientCookie = [1, 2, 3, 4, 5, 6, 7, 8];
+            byte[] serverCookie = DnsCookies.GenerateServerCookie(secret, clientCookie, IPAddress.Loopback);
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _));
+            Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Parse("192.0.2.1"), secret, out _, out _));
+        }
+
+        static void bogousFill(byte[] buffer)
+        {
+            for (int i = 0; i < buffer.Length; i++)
+                buffer[i] = (byte)(0xaa + i);
+        }
+
+        static DnsDatagram Query(string name, EDnsOption cookie)
+        {
+            return new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, options: [cookie]);
+        }
+
+        static EDnsOption CookieOption(byte[] data)
+        {
+            return new EDnsOption(EDnsOptionCode.COOKIE, new EDnsUnknownOptionData(data));
+        }
+
+        static DnsDatagramEdns Edns(byte[] cookie)
+        {
+            return Query("example", CookieOption(cookie)).EDNS;
+        }
+
+        static byte[] FindCookie(DnsDatagram response)
+        {
+            Assert.NotNull(response.EDNS);
+            foreach (EDnsOption option in response.EDNS.Options)
+            {
+                if ((option.Code == EDnsOptionCode.COOKIE) && (option.Data is EDnsUnknownOptionData data))
+                    return data.Data;
+            }
+
+            return null;
+        }
+
+        static byte[] Concat(byte[] left, byte[] right)
+        {
+            byte[] result = new byte[left.Length + right.Length];
+            Buffer.BlockCopy(left, 0, result, 0, left.Length);
+            Buffer.BlockCopy(right, 0, result, left.Length, right.Length);
+            return result;
+        }
+    }
+}

@@ -187,6 +187,8 @@ namespace DnsServerCore.Dns
         int _qpmLimitUdpTruncationPercentage = 50; //percentage of requests that are responded with TC when QPM limit exceeds for UDP (Slip)
         IReadOnlyCollection<NetworkAddress> _qpmLimitBypassList;
 
+        readonly byte[] _dnsCookieSecret = RandomNumberGenerator.GetBytes(16);
+
         int _clientTimeout = 2000;
         int _tcpSendTimeout = 10000;
         int _tcpReceiveTimeout = 10000;
@@ -2936,7 +2938,7 @@ namespace DnsServerCore.Dns
             return IsRecursionAllowedFor(connectionAddress, forwardedClient, IsRecursionAllowed);
         }
 
-        private async Task<DnsDatagram> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed)
+        internal async Task<DnsDatagram> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed)
         {
             foreach (IDnsRequestController requestController in _dnsApplicationManager.DnsRequestControllers)
             {
@@ -3000,6 +3002,15 @@ namespace DnsServerCore.Dns
             {
                 if (request.EDNS.Version != 0)
                     return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.BADVERS, request.Question, null, null, null, _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+
+                switch (DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption))
+                {
+                    case DnsCookies.CookieCheck.Malformed:
+                        return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+
+                    case DnsCookies.CookieCheck.BadCookie:
+                        return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.BADCOOKIE, request.Question, null, null, null, _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [DnsCookies.ToOption(cookieOption)]) { Tag = DnsServerResponseType.Authoritative };
+                }
             }
 
             DnsDatagram response = await ProcessQueryAsync(request, remoteEP, protocol, isRecursionAllowed, false, _clientTimeout, null);
@@ -3036,29 +3047,59 @@ namespace DnsServerCore.Dns
                 return response;
             }
 
-            if (response.EDNS is not null)
-                return response;
-
             if (response.NextDatagram is not null)
                 return response; //zone transfer response
 
-            IReadOnlyList<EDnsOption> options = null;
+            List<EDnsOption> options = new List<EDnsOption>();
+
+            if (response.EDNS?.Options is not null)
+            {
+                foreach (EDnsOption option in response.EDNS.Options)
+                {
+                    if (option.Code == EDnsOptionCode.COOKIE)
+                        continue;
+
+                    options.Add(option);
+                }
+            }
 
             EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption(true);
-            if (requestECS is not null)
-                options = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, 0, requestECS.Address);
+            if ((requestECS is not null) && !ContainsOption(options, EDnsOptionCode.EDNS_CLIENT_SUBNET))
+                options.AddRange(EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, 0, requestECS.Address));
+
+            DnsCookies.CookieCheck cookieCheck = DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption);
+            if ((cookieOption is not null) && ((cookieCheck == DnsCookies.CookieCheck.ClientOnly) || (cookieCheck == DnsCookies.CookieCheck.Valid)))
+                options.Add(DnsCookies.ToOption(cookieOption));
+
+            IReadOnlyList<EDnsOption> finalOptions = options.Count == 0 ? null : options;
+            ushort udpPayloadSize = response.EDNS is null ? _udpPayloadSize : response.EDNS.UdpPayloadSize;
+            EDnsHeaderFlags ednsFlags = response.EDNS is null ? (_dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) : response.EDNS.Flags;
+
+            if (response.EDNS is not null)
+                return response.CloneWithEDnsOptions(udpPayloadSize, response.EDNS.ExtendedRCODE, response.EDNS.Version, ednsFlags, finalOptions);
 
             if (response.Additional.Count == 0)
-                return response.Clone(null, null, [DnsDatagramEdns.GetOPTFor(_udpPayloadSize, response.RCODE, 0, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options)]);
+                return response.Clone(null, null, [DnsDatagramEdns.GetOPTFor(udpPayloadSize, response.RCODE, 0, ednsFlags, finalOptions)]);
 
             DnsResourceRecord[] newAdditional = new DnsResourceRecord[response.Additional.Count + 1];
 
             for (int i = 0; i < response.Additional.Count; i++)
                 newAdditional[i] = response.Additional[i];
 
-            newAdditional[response.Additional.Count] = DnsDatagramEdns.GetOPTFor(_udpPayloadSize, response.RCODE, 0, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options);
+            newAdditional[response.Additional.Count] = DnsDatagramEdns.GetOPTFor(udpPayloadSize, response.RCODE, 0, ednsFlags, finalOptions);
 
             return response.Clone(null, null, newAdditional);
+        }
+
+        static bool ContainsOption(IReadOnlyList<EDnsOption> options, EDnsOptionCode code)
+        {
+            foreach (EDnsOption option in options)
+            {
+                if (option.Code == code)
+                    return true;
+            }
+
+            return false;
         }
 
         private async Task<DnsDatagram> ProcessQueryAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, bool skipDnsAppAuthoritativeRequestHandlers, int clientTimeout, string tsigAuthenticatedKeyName)
