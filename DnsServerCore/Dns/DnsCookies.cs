@@ -132,11 +132,9 @@ namespace DnsServerCore.Dns
             Buffer.BlockCopy(serverCookie, 0, timestamp, 0, 4);
 
             byte[] expected = ComputeHash(secret, clientCookie, clientAddress, timestamp);
-            for (int i = 0; i < SERVER_COOKIE_LENGTH; i++)
-            {
-                if (serverCookie[4 + i] != expected[i])
-                    return false;
-            }
+            //compare the full hash without early exit (timing side channel)
+            if (!CryptographicOperations.FixedTimeEquals(serverCookie.AsSpan(4, SERVER_COOKIE_LENGTH), expected))
+                return false;
 
             byte[] tsBytes = new byte[4];
             Buffer.BlockCopy(timestamp, 0, tsBytes, 0, 4);

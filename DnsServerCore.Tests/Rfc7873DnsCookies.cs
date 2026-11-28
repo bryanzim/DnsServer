@@ -119,6 +119,21 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void ServerCookieWithLastHashByteFlippedIsBadCookie()
+        {
+            byte[] secret = new byte[16];
+            for (int i = 0; i < secret.Length; i++)
+                secret[i] = (byte)(i + 3);
+
+            byte[] clientCookie = [31, 32, 33, 34, 35, 36, 37, 38];
+            byte[] serverCookie = DnsCookies.GenerateServerCookie(secret, clientCookie, IPAddress.Loopback);
+            serverCookie[serverCookie.Length - 1] ^= 0xff;
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _));
+        }
+
+        [Fact]
         public void Ipv4MappedAddressSharesTheIpv4ServerCookie()
         {
             byte[] secret = new byte[16];
