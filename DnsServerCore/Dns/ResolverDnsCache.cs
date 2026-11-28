@@ -205,20 +205,18 @@ namespace DnsServerCore.Dns
 
             if ((authResponse is not null) && (authResponse.Authority.Count > 0))
             {
+                DnsResourceRecord authResponseFirstAuthority = authResponse.FindFirstAuthorityRecord();
+
+                //conditional forwarders win over any deeper cached NS (split-horizon / policy)
+                if (!_skipConditionalForwardingResolution && (authResponseFirstAuthority.Type == DnsResourceRecordType.FWD))
+                    return await DoConditionalForwardingResolutionAsync(request, authResponse.Authority);
+
                 if ((cacheResponse is not null) && (cacheResponse.Authority.Count > 0))
                 {
-                    DnsResourceRecord authResponseFirstAuthority = authResponse.FindFirstAuthorityRecord();
                     DnsResourceRecord cacheResponseFirstAuthority = cacheResponse.FindFirstAuthorityRecord();
 
                     if (cacheResponseFirstAuthority.Name.Length > authResponseFirstAuthority.Name.Length)
                         return cacheResponse;
-                }
-
-                if (!_skipConditionalForwardingResolution)
-                {
-                    DnsResourceRecord authResponseFirstAuthority = authResponse.FindFirstAuthorityRecord();
-                    if (authResponseFirstAuthority.Type == DnsResourceRecordType.FWD)
-                        return await DoConditionalForwardingResolutionAsync(request, authResponse.Authority);
                 }
 
                 return authResponse;
