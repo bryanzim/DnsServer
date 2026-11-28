@@ -1,3 +1,4 @@
+using DnsServerCore.Dns.Zones;
 using System.Net;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
@@ -46,6 +47,35 @@ namespace DnsServerCore.Tests
             Assert.Equal(DnsResponseCode.NoError, response.RCODE);
             Assert.True(response.CheckingDisabled);
             Assert.Empty(response.Answer);
+        }
+
+        [Fact]
+        public async Task AxfrAnswerEchoesCheckingDisabled()
+        {
+            const string zone = "cd-axfr.example";
+            AuthZoneInfo info = _dns.CreateZone(zone);
+            info.ZoneTransfer = AuthZoneTransfer.Allow;
+
+            DnsDatagram request = new DnsDatagram(3, false, DnsOpcode.StandardQuery, false, false, false, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.AXFR, DnsClass.IN)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tcp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.True(response.CheckingDisabled);
+            Assert.Equal(DnsResourceRecordType.SOA, DnsTest.AllAnswers(response)[0].Type);
+        }
+
+        [Fact]
+        public async Task AxfrRefusedEchoesCheckingDisabled()
+        {
+            const string zone = "cd-axfr-deny.example";
+            AuthZoneInfo info = _dns.CreateZone(zone);
+            info.ZoneTransfer = AuthZoneTransfer.Deny;
+
+            DnsDatagram request = new DnsDatagram(4, false, DnsOpcode.StandardQuery, false, false, false, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.AXFR, DnsClass.IN)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tcp, true);
+
+            Assert.Equal(DnsResponseCode.Refused, response.RCODE);
+            Assert.True(response.CheckingDisabled);
         }
     }
 }
