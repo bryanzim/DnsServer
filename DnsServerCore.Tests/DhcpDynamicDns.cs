@@ -116,6 +116,18 @@ namespace DnsServerCore.Tests
             Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(Zone, "*.dhcp.example", DnsResourceRecordType.A));
         }
 
+        [Fact]
+        public void ReservedLeaseDoesNotOverwriteCnameAtSameName()
+        {
+            _dns.Set(Zone, "printer.dhcp.example", DnsResourceRecordType.CNAME, new DnsCNAMERecordData("other.dhcp.example"));
+
+            Lease lease = new Lease(LeaseType.Reserved, "printer.dhcp.example", DhcpMessageHardwareAddressType.Ethernet, "00-11-22-33-44-77", IPAddress.Parse("192.0.2.15"), null);
+            _dhcp.AddDnsEntries(_scope, lease);
+
+            Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(Zone, "printer.dhcp.example", DnsResourceRecordType.A));
+            Assert.Single(_dns.Server.AuthZoneManager.GetRecords(Zone, "printer.dhcp.example", DnsResourceRecordType.CNAME));
+        }
+
         void Publish(string hostName, string address)
         {
             Lease lease = new Lease(LeaseType.Dynamic, hostName, DhcpMessageHardwareAddressType.Ethernet, "00-11-22-33-44-55", IPAddress.Parse(address), null);

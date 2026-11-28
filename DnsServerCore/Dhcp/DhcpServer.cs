@@ -1239,9 +1239,8 @@ namespace DnsServerCore.Dhcp
 
                 zoneName = zoneInfo.Name;
 
-                if (!isReservedLease)
+                //refuse A at a name that already has non-A data (e.g. CNAME); applies to reserved and dynamic leases
                 {
-                    //a name that already has records is not free for a dynamic client to claim, even when it has no A
                     List<DnsResourceRecord> existingAtName = new List<DnsResourceRecord>();
                     _dnsServer.AuthZoneManager.ListAllRecords(zoneName, domain, existingAtName);
 
