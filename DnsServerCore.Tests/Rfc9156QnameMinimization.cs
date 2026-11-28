@@ -86,6 +86,45 @@ namespace DnsServerCore.Tests
             Assert.Equal(IPAddress.Parse("192.0.2.90"), ((DnsARecordData)answer.RDATA).Address);
         }
 
+        [Fact]
+        public void DeepLabelsAdvanceOneLabelPerZoneCut()
+        {
+            DnsQuestionRecord question = new DnsQuestionRecord("a.b.c.example", DnsResourceRecordType.A, DnsClass.IN);
+
+            SetZoneCut(question, "");
+            Assert.Equal("example", GetMinimizedName(question));
+            Assert.Equal(DnsResourceRecordType.A, GetMinimizedType(question));
+
+            SetZoneCut(question, "example");
+            Assert.Equal("c.example", GetMinimizedName(question));
+
+            SetZoneCut(question, "c.example");
+            Assert.Equal("b.c.example", GetMinimizedName(question));
+
+            SetZoneCut(question, "b.c.example");
+            Assert.Equal("a.b.c.example", GetMinimizedName(question));
+            Assert.Equal(DnsResourceRecordType.A, GetMinimizedType(question));
+        }
+
+        [Fact]
+        public void IntermediateStepsUseAExceptForDsAndAaaa()
+        {
+            DnsQuestionRecord mx = new DnsQuestionRecord("mail.example.org", DnsResourceRecordType.MX, DnsClass.IN);
+            SetZoneCut(mx, "");
+            Assert.Equal("org", GetMinimizedName(mx));
+            Assert.Equal(DnsResourceRecordType.A, GetMinimizedType(mx));
+
+            DnsQuestionRecord aaaa = new DnsQuestionRecord("www.example.org", DnsResourceRecordType.AAAA, DnsClass.IN);
+            SetZoneCut(aaaa, "");
+            Assert.Equal("org", GetMinimizedName(aaaa));
+            Assert.Equal(DnsResourceRecordType.AAAA, GetMinimizedType(aaaa));
+
+            DnsQuestionRecord ds = new DnsQuestionRecord("example.org", DnsResourceRecordType.DS, DnsClass.IN);
+            SetZoneCut(ds, "");
+            Assert.Equal("org", GetMinimizedName(ds));
+            Assert.Equal(DnsResourceRecordType.DS, GetMinimizedType(ds));
+        }
+
         static void SetZoneCut(DnsQuestionRecord question, string zoneCut)
         {
             PropertyInfo property = typeof(DnsQuestionRecord).GetProperty("ZoneCut", BindingFlags.Instance | BindingFlags.NonPublic);
