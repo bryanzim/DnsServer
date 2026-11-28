@@ -112,5 +112,32 @@ namespace DnsServerCore.Tests
 
             Assert.Empty(secondary.GetAllMemberZoneNames());
         }
+
+        [Fact]
+        public void CatalogPrimaryTsigKeyPrefersTheLargestSameKeySet()
+        {
+            IPAddress a = IPAddress.Parse("192.0.2.1");
+            IPAddress b = IPAddress.Parse("192.0.2.2");
+            IPAddress c = IPAddress.Parse("192.0.2.3");
+            IPAddress d = IPAddress.Parse("192.0.2.4");
+
+            Assert.Equal("key-b.example", SecondaryCatalogZone.SelectCatalogPrimaryTsigKeyName([
+                new System.Tuple<IPAddress, string>(a, "key-a.example"),
+                new System.Tuple<IPAddress, string>(b, "key-b.example"),
+                new System.Tuple<IPAddress, string>(c, "key-b.example")
+            ]));
+
+            Assert.Null(SecondaryCatalogZone.SelectCatalogPrimaryTsigKeyName([
+                new System.Tuple<IPAddress, string>(a, null),
+                new System.Tuple<IPAddress, string>(b, null),
+                new System.Tuple<IPAddress, string>(c, "lonely.example")
+            ]));
+
+            //on a tie, prefer a TSIG key over an unkeyed primary
+            Assert.Equal("only.example", SecondaryCatalogZone.SelectCatalogPrimaryTsigKeyName([
+                new System.Tuple<IPAddress, string>(a, null),
+                new System.Tuple<IPAddress, string>(b, "only.example")
+            ]));
+        }
     }
 }

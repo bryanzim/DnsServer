@@ -849,16 +849,31 @@ namespace DnsServerCore.Dns.Zones
             return AuthZoneType.Primary;
         }
 
-        private static string SelectCatalogPrimaryTsigKeyName(List<Tuple<IPAddress, string>> primaries)
+        internal static string SelectCatalogPrimaryTsigKeyName(List<Tuple<IPAddress, string>> primaries)
         {
-            //an unkeyed address is listed before keyed ones; a null key must not hide a TSIG primary
-            foreach (Tuple<IPAddress, string> primary in primaries)
+            //Secondary zones support one TSIG key; keep the largest same-key primary set (null = unkeyed).
+            string selectedKey = null;
+            int selectedCount = 0;
+
+            for (int i = 0; i < primaries.Count; i++)
             {
-                if (primary.Item2 is not null)
-                    return primary.Item2;
+                string key = primaries[i].Item2;
+                int count = 0;
+
+                for (int j = 0; j < primaries.Count; j++)
+                {
+                    if (string.Equals(primaries[j].Item2, key, StringComparison.OrdinalIgnoreCase))
+                        count++;
+                }
+
+                if ((count > selectedCount) || ((count == selectedCount) && (selectedKey is null) && (key is not null)))
+                {
+                    selectedKey = key;
+                    selectedCount = count;
+                }
             }
 
-            return null;
+            return selectedKey;
         }
 
         private List<Tuple<IPAddress, string>> GetPrimariesProperty(string memberZoneDomain)
