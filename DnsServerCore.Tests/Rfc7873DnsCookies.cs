@@ -92,6 +92,29 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task BadCookieOverTcpIsProcessedWithAFreshCookie()
+        {
+            const string zone = "tcp-bad-cookie.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.73")));
+
+            byte[] clientCookie = [51, 52, 53, 54, 55, 56, 57, 58];
+            byte[] bogusServer = new byte[20];
+            for (int i = 0; i < bogusServer.Length; i++)
+                bogusServer[i] = (byte)(i + 1);
+
+            DnsDatagram request = Query("www." + zone, CookieOption(Concat(clientCookie, bogusServer)));
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tcp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.A, "www." + zone));
+            byte[] option = FindCookie(response);
+            Assert.NotNull(option);
+            Assert.Equal(clientCookie, option.AsSpan(0, 8).ToArray());
+            Assert.True(option.Length > 8);
+        }
+
+        [Fact]
         public async Task MultipleCookieOptionsAreFormatError()
         {
             const string zone = "multi-cookie.example";

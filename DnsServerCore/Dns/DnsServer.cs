@@ -3011,7 +3011,11 @@ namespace DnsServerCore.Dns
                         return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
 
                     case DnsCookies.CookieCheck.BadCookie:
-                        return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.BADCOOKIE, request.Question, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [DnsCookies.ToOption(cookieOption)]) { Tag = DnsServerResponseType.Authoritative };
+                        //RFC 7873 §5.2.3: over TCP/DoT/DoH, process the query and return a fresh cookie
+                        if (protocol == DnsTransportProtocol.Udp)
+                            return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.BADCOOKIE, request.Question, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [DnsCookies.ToOption(cookieOption)]) { Tag = DnsServerResponseType.Authoritative };
+
+                        break;
                 }
             }
 
@@ -3091,7 +3095,7 @@ namespace DnsServerCore.Dns
                 options.AddRange(EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, 0, requestECS.Address));
 
             DnsCookies.CookieCheck cookieCheck = DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption);
-            if ((cookieOption is not null) && ((cookieCheck == DnsCookies.CookieCheck.ClientOnly) || (cookieCheck == DnsCookies.CookieCheck.Valid)))
+            if ((cookieOption is not null) && ((cookieCheck == DnsCookies.CookieCheck.ClientOnly) || (cookieCheck == DnsCookies.CookieCheck.Valid) || (cookieCheck == DnsCookies.CookieCheck.BadCookie)))
                 options.Add(DnsCookies.ToOption(cookieOption));
 
             IReadOnlyList<EDnsOption> finalOptions = options.Count == 0 ? null : options;
