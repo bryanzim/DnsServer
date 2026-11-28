@@ -2990,13 +2990,12 @@ namespace DnsServerCore.Dns.ZoneManagers
                 throw new InvalidOperationException("No SOA record was found for IXFR.");
 
             DnsResourceRecord currentSoaRecord = soaRecords[0];
-            uint clientSerial = (clientSoaRecord.RDATA as DnsSOARecordData).Serial;
+            DnsSOARecordData currentSoa = currentSoaRecord.RDATA as DnsSOARecordData;
+            DnsSOARecordData clientSoa = clientSoaRecord.RDATA as DnsSOARecordData;
 
-            if (clientSerial == (currentSoaRecord.RDATA as DnsSOARecordData).Serial)
-            {
-                //zone not modified
+            //RFC 1995 §2: same or newer client serial gets only the current SOA
+            if (!clientSoa.IsZoneUpdateAvailable(currentSoa))
                 return [currentSoaRecord];
-            }
 
             //find history record start from client serial
             IReadOnlyList<DnsResourceRecord> zoneHistory = authZone.ZoneHistory;
@@ -3005,7 +3004,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             while (index < zoneHistory.Count)
             {
                 //check difference sequence
-                if ((zoneHistory[index].RDATA as DnsSOARecordData).Serial == clientSerial)
+                if ((zoneHistory[index].RDATA as DnsSOARecordData).Serial == clientSoa.Serial)
                     break; //found history for client's serial
 
                 //skip to next difference sequence

@@ -33,6 +33,22 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void NewerClientSerialReturnsOnlyTheCurrentSoa()
+        {
+            const string zone = "ixfr-newer.example";
+            _dns.CreateZone(zone);
+            DnsResourceRecord current = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
+            DnsSOARecordData soa = (DnsSOARecordData)current.RDATA;
+            DnsResourceRecord newerClient = new DnsResourceRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN, current.TTL, new DnsSOARecordData(soa.PrimaryNameServer, soa.ResponsiblePerson, soa.Serial + 10, soa.Refresh, soa.Retry, soa.Expire, soa.Minimum));
+
+            IReadOnlyList<DnsResourceRecord> answers = _dns.Server.AuthZoneManager.QueryIncrementalZoneTransferRecords(zone, newerClient);
+
+            DnsResourceRecord answer = Assert.Single(answers);
+            Assert.Equal(DnsResourceRecordType.SOA, answer.Type);
+            Assert.Equal(soa.Serial, ((DnsSOARecordData)answer.RDATA).Serial);
+        }
+
+        [Fact]
         public async Task IxfrReturnsTheDeltaAndThenOnlyTheCurrentSoa()
         {
             const string zone = "ixfr.example";
