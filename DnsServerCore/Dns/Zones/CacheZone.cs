@@ -462,21 +462,41 @@ namespace DnsServerCore.Dns.Zones
                     }
 
                 case DnsResourceRecordType.ANY:
-                    List<DnsResourceRecord> anyRecords = new List<DnsResourceRecord>(entries.Count * 2);
-
-                    foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in entries)
                     {
-                        switch (entry.Key)
+                        //serve a cached NXDOMAIN/NODATA/failure for ANY before synthesizing a minimal answer
+                        foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in entries)
                         {
-                            case DnsResourceRecordType.DS:
-                            case DnsResourceRecordType.NS: //parent side NS
-                                continue;
+                            switch (entry.Key)
+                            {
+                                case DnsResourceRecordType.DS:
+                                case DnsResourceRecordType.NS: //parent side NS
+                                    continue;
+                            }
+
+                            IReadOnlyList<DnsResourceRecord> special = ValidateRRSet(entry.Value, serveStale, false);
+                            if ((special.Count > 0) && (special[0].RDATA is DnsCache.DnsSpecialCacheRecordData))
+                                return special;
                         }
 
-                        anyRecords.AddRange(ValidateRRSet(entry.Value, serveStale, true));
-                    }
+                        //RFC 8482: do not dump every cached RRset for ANY
+                        foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in entries)
+                        {
+                            switch (entry.Key)
+                            {
+                                case DnsResourceRecordType.DS:
+                                case DnsResourceRecordType.NS: //parent side NS
+                                case DnsResourceRecordType.RRSIG:
+                                case DnsResourceRecordType.NSEC:
+                                case DnsResourceRecordType.NSEC3:
+                                    continue;
+                            }
 
-                    return anyRecords;
+                            if (ValidateRRSet(entry.Value, serveStale, true).Count > 0)
+                                return [new DnsResourceRecord(_name, DnsResourceRecordType.HINFO, DnsClass.IN, 3600, new DnsHINFORecordData("RFC8482", ""))];
+                        }
+
+                        return [];
+                    }
 
                 default:
                     {

@@ -76,6 +76,37 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void CachedAnyReturnsHinfoInsteadOfEveryRrset()
+        {
+            const string name = "www.any-cache.example";
+            DnsResourceRecord a = new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.83")));
+            DnsResourceRecord aaaa = new DnsResourceRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN, 300, new DnsAAAARecordData(IPAddress.Parse("2001:db8::83")));
+            DnsDatagram response = new DnsDatagram(0, true, DnsOpcode.StandardQuery, false, false, false, true, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)], [a, aaaa]);
+            _dns.Server.CacheZoneManager.CacheResponse(response);
+
+            DnsDatagram cached = _dns.Server.CacheZoneManager.Query(new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.ANY, DnsClass.IN)]), false);
+
+            Assert.NotNull(cached);
+            Assert.Equal(DnsResponseCode.NoError, cached.RCODE);
+            Assert.Single(cached.Answer);
+            Assert.Equal(DnsResourceRecordType.HINFO, cached.Answer[0].Type);
+        }
+
+        [Fact]
+        public void CachedNxDomainIsServedForAny()
+        {
+            const string name = "gone.any-negative.example";
+            DnsResourceRecord soa = new DnsResourceRecord("any-negative.example", DnsResourceRecordType.SOA, DnsClass.IN, 60, new DnsSOARecordData("ns.example", "hostadmin.any-negative.example", 1, 900, 300, 86400, 60));
+            DnsDatagram response = new DnsDatagram(0, true, DnsOpcode.StandardQuery, true, false, false, true, false, false, DnsResponseCode.NxDomain, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)], null, [soa]);
+            _dns.Server.CacheZoneManager.CacheResponse(response);
+
+            DnsDatagram cached = _dns.Server.CacheZoneManager.Query(new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.ANY, DnsClass.IN)]), false);
+
+            Assert.NotNull(cached);
+            Assert.Equal(DnsResponseCode.NxDomain, cached.RCODE);
+        }
+
+        [Fact]
         public async Task DnssecAwareAnyReturnsOneSignedRrsetInsteadOfUnsignedHinfo()
         {
             const string zone = "any-dnssec.example";
