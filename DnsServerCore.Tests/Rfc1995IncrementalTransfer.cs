@@ -1,5 +1,6 @@
 using DnsServerCore.Dns;
 using DnsServerCore.Dns.Zones;
+using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Threading.Tasks;
@@ -85,6 +86,50 @@ namespace DnsServerCore.Tests
             DnsResourceRecord answer = Assert.Single(truncated.Answer);
             Assert.Equal(DnsResourceRecordType.SOA, answer.Type);
             Assert.Equal(42u, ((DnsSOARecordData)answer.RDATA).Serial);
+        }
+
+        [Fact]
+        public async Task SignedUdpIxfrOverflowStaysSignedWithASingleSoa()
+        {
+            const string zone = "ixfr-tsig-overflow.example";
+            const string keyName = "ixfr-overflow-key.example";
+            AuthZoneInfo info = _dns.CreateZone(zone);
+            info.ZoneTransfer = AuthZoneTransfer.Allow;
+            info.ApexZone.ZoneTransferTsigKeyNames = new HashSet<string> { keyName };
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                DnsResourceRecord before = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
+                for (int i = 0; i < 80; i++)
+                    _dns.Add(zone, "h" + i + "." + zone, DnsResourceRecordType.TXT, new DnsTXTRecordData(new string('x', 200)));
+
+                DnsResourceRecord after = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
+                DnsDatagram signed = DnsTest.RoundTrip(Ixfr(zone, CopySoa(before), false).SignRequest(key, 300));
+                DnsDatagram oversized = await _dns.Server.ProcessRequestAsync(signed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NoError, oversized.RCODE);
+                Assert.NotNull(oversized.NextDatagram); // multi-message IXFR would not fit on UDP
+
+                // ProcessUdpRequestAsync applies this before sending: RFC 1995 single SOA, still TSIG-signed
+                DnsDatagram response = DnsServer.CreateIxfrUdpOverflowResponse(signed, oversized, 1232).SignResponse(signed, _dns.Server.TsigKeys);
+
+                Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                Assert.False(response.Truncation);
+                Assert.True(response.IsSigned);
+                Assert.Equal(DnsTsigError.NoError, response.TsigError);
+                Assert.Null(response.NextDatagram);
+                DnsResourceRecord answer = Assert.Single(response.Answer);
+                Assert.Equal(DnsResourceRecordType.SOA, answer.Type);
+                Assert.Equal(((DnsSOARecordData)after.RDATA).Serial, ((DnsSOARecordData)answer.RDATA).Serial);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
         }
 
         [Fact]

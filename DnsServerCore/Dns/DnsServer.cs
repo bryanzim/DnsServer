@@ -2072,29 +2072,13 @@ namespace DnsServerCore.Dns
                     {
                         //RFC 1995: multi-message IXFR over UDP → single SOA of the current version
                         response = CreateIxfrUdpOverflowResponse(request, response, _udpPayloadSize);
+                        response = TrySignUdpResponse(request, response);
                     }
                     else
                     {
                         //a split zone transfer is more than one message; the first chunk can still compress into this buffer
                         DnsDatagram truncatedResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
-
-                        if (response.IsSigned)
-                        {
-                            try
-                            {
-                                truncatedResponse = truncatedResponse.SignResponse(request, _tsigKeys);
-                            }
-                            catch (NotSupportedException)
-                            {
-                                //the signed truncation does not fit; send it unsigned
-                            }
-                            catch (InvalidOperationException)
-                            {
-                                //the signed truncation does not fit; send it unsigned
-                            }
-                        }
-
-                        response = truncatedResponse;
+                        response = TrySignUdpResponse(request, truncatedResponse);
                     }
                 }
 
@@ -2106,26 +2090,17 @@ namespace DnsServerCore.Dns
                     }
                     catch (NotSupportedException)
                     {
-                        if (response.IsSigned)
+                        if ((response.Question.Count > 0) && (response.Question[0].Type == DnsResourceRecordType.IXFR))
+                        {
+                            //RFC 1995 §2/§7 + RFC 8945: single current SOA, still signed when the request was
+                            response = CreateIxfrUdpOverflowResponse(request, response, _udpPayloadSize);
+                            response = TrySignUdpResponse(request, response);
+                        }
+                        else if (request.IsSigned)
                         {
                             //rfc8945 section 5.3: sign the truncated message; omit the TSIG when it does not fit
                             DnsDatagram truncatedResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
-
-                            try
-                            {
-                                DnsDatagram signedTruncatedResponse = truncatedResponse.SignResponse(request, _tsigKeys);
-                                sendBufferStream.Position = 0;
-                                signedTruncatedResponse.WriteTo(sendBufferStream);
-                                response = signedTruncatedResponse;
-                            }
-                            catch (NotSupportedException)
-                            {
-                                response = truncatedResponse;
-                            }
-                            catch (InvalidOperationException)
-                            {
-                                response = truncatedResponse;
-                            }
+                            response = TrySignUdpResponse(request, truncatedResponse);
                         }
                         else
                         {
@@ -2143,17 +2118,13 @@ namespace DnsServerCore.Dns
                                     try
                                     {
                                         response.WriteTo(sendBufferStream);
+                                        break;
                                     }
                                     catch (NotSupportedException)
                                     {
                                         //send TC since response is still big even after removing glue records
                                         response = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
                                     }
-                                    break;
-
-                                case DnsResourceRecordType.IXFR:
-                                    //RFC 1995 §2/§7: UDP IXFR that does not fit → single SOA of the current version (client falls back to TCP)
-                                    response = CreateIxfrUdpOverflowResponse(request, response, _udpPayloadSize);
                                     break;
 
                                 default:
@@ -2213,6 +2184,26 @@ namespace DnsServerCore.Dns
             ushort payload = request.EDNS is null ? ushort.MinValue : udpPayloadSize;
 
             return new DnsDatagram(request.Identifier, true, request.OPCODE, oversizedResponse.AuthoritativeAnswer, false, request.RecursionDesired, oversizedResponse.RecursionAvailable, oversizedResponse.AuthenticData, request.CheckingDisabled, oversizedResponse.RCODE, request.Question, answer, null, null, payload) { Tag = DnsServerResponseType.Authoritative };
+        }
+
+        //RFC 8945: keep TSIG on truncated/overflow UDP replies when the request was signed
+        DnsDatagram TrySignUdpResponse(DnsDatagram request, DnsDatagram response)
+        {
+            if (!request.IsSigned)
+                return response;
+
+            try
+            {
+                return response.SignResponse(request, _tsigKeys);
+            }
+            catch (NotSupportedException)
+            {
+                return response; //omit TSIG when it does not fit
+            }
+            catch (InvalidOperationException)
+            {
+                return response;
+            }
         }
 
         private async Task AcceptConnectionAsync(Socket tcpListener, DnsTransportProtocol protocol)
