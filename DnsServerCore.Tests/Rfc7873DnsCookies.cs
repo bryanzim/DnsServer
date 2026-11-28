@@ -210,6 +210,41 @@ namespace DnsServerCore.Tests
             Assert.Equal(ipv4, DnsCookies.NormalizeClientAddress(mapped));
         }
 
+        [Fact]
+        public void FreshServerCookieIsEchoedUnchanged()
+        {
+            byte[] secret = Secret(7);
+            byte[] clientCookie = [51, 52, 53, 54, 55, 56, 57, 58];
+            byte[] serverCookie = DnsCookies.GenerateServerCookieAt(secret, clientCookie, IPAddress.Loopback, DateTime.UtcNow.AddMinutes(-5));
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out byte[] response));
+            Assert.Equal(option, response);
+        }
+
+        [Fact]
+        public void ServerCookiePastHalfLifeIsRefreshed()
+        {
+            byte[] secret = Secret(9);
+            byte[] clientCookie = [61, 62, 63, 64, 65, 66, 67, 68];
+            byte[] serverCookie = DnsCookies.GenerateServerCookieAt(secret, clientCookie, IPAddress.Loopback, DateTime.UtcNow.AddMinutes(-31));
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out byte[] response));
+            Assert.Equal(clientCookie, response.AsSpan(0, 8).ToArray());
+            Assert.NotEqual(serverCookie, response.AsSpan(8).ToArray());
+            Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(response), IPAddress.Loopback, secret, out _, out _));
+        }
+
+        static byte[] Secret(byte seed)
+        {
+            byte[] secret = new byte[16];
+            for (int i = 0; i < secret.Length; i++)
+                secret[i] = (byte)(seed + i);
+
+            return secret;
+        }
+
         static void bogousFill(byte[] buffer)
         {
             for (int i = 0; i < buffer.Length; i++)

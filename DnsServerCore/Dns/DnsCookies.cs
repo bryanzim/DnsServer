@@ -34,6 +34,7 @@ namespace DnsServerCore.Dns
         public const int COOKIE_OPTION_MIN = CLIENT_COOKIE_LENGTH;
         public const int COOKIE_OPTION_MAX = CLIENT_COOKIE_LENGTH + 32;
         static readonly TimeSpan SERVER_COOKIE_LIFETIME = TimeSpan.FromHours(1);
+        static readonly TimeSpan SERVER_COOKIE_REFRESH_AGE = TimeSpan.FromMinutes(30); //RFC 9018: refresh after half lifetime
 
         public enum CookieCheck
         {
@@ -87,13 +88,18 @@ namespace DnsServerCore.Dns
             byte[] serverCookie = new byte[raw.Length - CLIENT_COOKIE_LENGTH];
             Buffer.BlockCopy(raw, CLIENT_COOKIE_LENGTH, serverCookie, 0, serverCookie.Length);
 
-            if (!IsServerCookieValid(secret, clientCookie, clientAddress, serverCookie))
+            if (!IsServerCookieValid(secret, clientCookie, clientAddress, serverCookie, out TimeSpan age))
             {
                 responseCookieOption = BuildOption(clientCookie, GenerateServerCookie(secret, clientCookie, clientAddress));
                 return CookieCheck.BadCookie;
             }
 
-            responseCookieOption = BuildOption(clientCookie, serverCookie);
+            //RFC 9018: SHOULD return a fresh server cookie once past half its lifetime
+            byte[] responseServerCookie = (age >= SERVER_COOKIE_REFRESH_AGE)
+                ? GenerateServerCookie(secret, clientCookie, clientAddress)
+                : serverCookie;
+
+            responseCookieOption = BuildOption(clientCookie, responseServerCookie);
             return CookieCheck.Valid;
         }
 
@@ -123,8 +129,10 @@ namespace DnsServerCore.Dns
             return serverCookie;
         }
 
-        static bool IsServerCookieValid(byte[] secret, byte[] clientCookie, IPAddress clientAddress, byte[] serverCookie)
+        static bool IsServerCookieValid(byte[] secret, byte[] clientCookie, IPAddress clientAddress, byte[] serverCookie, out TimeSpan age)
         {
+            age = TimeSpan.Zero;
+
             if (serverCookie.Length != 4 + SERVER_COOKIE_LENGTH)
                 return false;
 
@@ -142,11 +150,25 @@ namespace DnsServerCore.Dns
                 Array.Reverse(tsBytes);
 
             DateTime issued = FromUnixTime(BitConverter.ToUInt32(tsBytes, 0));
-            TimeSpan age = DateTime.UtcNow - issued;
+            age = DateTime.UtcNow - issued;
             if (age < TimeSpan.Zero)
                 age = -age;
 
             return age <= SERVER_COOKIE_LIFETIME;
+        }
+
+        //test helper: build a server cookie with an explicit unix timestamp
+        internal static byte[] GenerateServerCookieAt(byte[] secret, byte[] clientCookie, IPAddress clientAddress, DateTime utcIssued)
+        {
+            byte[] timestamp = BitConverter.GetBytes(ToUnixTime(utcIssued));
+            if (BitConverter.IsLittleEndian)
+                Array.Reverse(timestamp);
+
+            byte[] hash = ComputeHash(secret, clientCookie, clientAddress, timestamp);
+            byte[] serverCookie = new byte[4 + SERVER_COOKIE_LENGTH];
+            Buffer.BlockCopy(timestamp, 0, serverCookie, 0, 4);
+            Buffer.BlockCopy(hash, 0, serverCookie, 4, SERVER_COOKIE_LENGTH);
+            return serverCookie;
         }
 
         static byte[] ComputeHash(byte[] secret, byte[] clientCookie, IPAddress clientAddress, byte[] timestamp)
