@@ -356,6 +356,8 @@ namespace DnsServerCore.Dhcp
                     break;
 
                 case DhcpOptionCode.OptionOverload:
+                    //must parse before file/sname overload flags are read (RFC 2132 §9.3)
+                    option.ParseOptionValue();
                     _optionOverload = option as OptionOverloadOption;
                     break;
             }
