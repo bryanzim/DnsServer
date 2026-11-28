@@ -2184,6 +2184,21 @@ namespace DnsServerCore.Dns
             return request.Identifier == 0;
         }
 
+        //RFC 9250 §4.3.3 / §5.5.2: edns-tcp-keepalive on DoQ is a fatal protocol error
+        internal static bool ContainsDoqForbiddenEdnsTcpKeepalive(DnsDatagram request)
+        {
+            if (request.EDNS?.Options is null)
+                return false;
+
+            foreach (EDnsOption option in request.EDNS.Options)
+            {
+                if (option.Code == EDnsOptionCode.EDNS_TCP_KEEPALIVE)
+                    return true;
+            }
+
+            return false;
+        }
+
         //RFC 8484 / HTTP content negotiation: treat common Accept forms as DoH-capable
         internal static bool AcceptsDnsMessageMediaType(string accept)
         {
@@ -2688,9 +2703,9 @@ namespace DnsServerCore.Dns
                     cancellationTokenSource.Cancel(); //cancel delay task
 
                     request = await task;
-                    if (!IsValidDoqMessageId(request))
+                    if (!IsValidDoqMessageId(request) || ContainsDoqForbiddenEdnsTcpKeepalive(request))
                     {
-                        //RFC 9250 §4.2.1: a non-zero Message ID is a protocol error
+                        //RFC 9250 §4.2.1 / §4.3.3 / §5.5.2: non-zero Message ID or edns-tcp-keepalive is a protocol error
                         quicStream.Abort(QuicAbortDirection.Both, (long)DnsOverQuicErrorCodes.DOQ_PROTOCOL_ERROR);
                         return;
                     }
