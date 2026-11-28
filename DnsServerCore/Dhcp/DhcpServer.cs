@@ -1362,7 +1362,7 @@ namespace DnsServerCore.Dhcp
                 reverseZoneName = reverseZoneInfo.Name;
 
                 IReadOnlyList<DnsResourceRecord> existingPtrRecords = _dnsServer.AuthZoneManager.GetRecords(reverseZoneName, reverseDomain, DnsResourceRecordType.PTR);
-                if ((existingPtrRecords.Count != 1) || (existingPtrRecords[0].TTL != scope.DnsTtl) || (existingPtrRecords[0].RDATA is not DnsPTRRecordData ptr) || !ptr.Domain.Equals(domain, StringComparison.Ordinal))
+                if ((existingPtrRecords.Count != 1) || (existingPtrRecords[0].TTL != scope.DnsTtl) || (existingPtrRecords[0].RDATA is not DnsPTRRecordData ptr) || !ptr.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase))
                 {
                     DnsResourceRecord ptrRecord = new DnsResourceRecord(reverseDomain, DnsResourceRecordType.PTR, DnsClass.IN, scope.DnsTtl, new DnsPTRRecordData(domain));
 

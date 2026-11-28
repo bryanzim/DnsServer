@@ -1,5 +1,6 @@
 using DnsServerCore.Auth;
 using DnsServerCore.Dhcp;
+using DnsServerCore.Dns.Zones;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -126,6 +127,27 @@ namespace DnsServerCore.Tests
 
             Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(Zone, "printer.dhcp.example", DnsResourceRecordType.A));
             Assert.Single(_dns.Server.AuthZoneManager.GetRecords(Zone, "printer.dhcp.example", DnsResourceRecordType.CNAME));
+        }
+
+        [Fact]
+        public void PtrDomainCompareIsCaseInsensitive()
+        {
+            const string host = "Case.dhcp.example";
+            IPAddress address = IPAddress.Parse("192.0.2.16");
+            string reverse = DnsServerCore.Dns.Zones.Zone.GetReverseZone(address, 32);
+            string reverseZone = DnsServerCore.Dns.Zones.Zone.GetReverseZone(address, IPAddress.Parse("255.255.255.0"));
+
+            if (_dns.Server.AuthZoneManager.GetAuthZoneInfo(reverseZone) is null)
+                _dns.CreateZone(reverseZone);
+
+            _dns.Set(reverseZone, reverse, DnsResourceRecordType.PTR, new DnsPTRRecordData("case.dhcp.example"), _scope.DnsTtl);
+
+            Lease lease = new Lease(LeaseType.Dynamic, host, DhcpMessageHardwareAddressType.Ethernet, "00-11-22-33-44-88", address, null);
+            _dhcp.AddDnsEntries(_scope, lease);
+
+            IReadOnlyList<DnsResourceRecord> ptrRecords = _dns.Server.AuthZoneManager.GetRecords(reverseZone, reverse, DnsResourceRecordType.PTR);
+            Assert.Single(ptrRecords);
+            Assert.Equal("case.dhcp.example", ((DnsPTRRecordData)ptrRecords[0].RDATA).Domain);
         }
 
         void Publish(string hostName, string address)
