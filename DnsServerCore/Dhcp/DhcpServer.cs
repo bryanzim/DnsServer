@@ -407,14 +407,14 @@ namespace DnsServerCore.Dhcp
                                 {
                                     //no existing lease or offer available for client
                                     //send nak
-                                    return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                                    return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                                 }
 
                                 if (!request.ClientIpAddress.Equals(leaseOffer.Address))
                                 {
                                     //client ip is incorrect
                                     //send nak
-                                    return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                                    return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                                 }
                             }
                             else
@@ -429,7 +429,7 @@ namespace DnsServerCore.Dhcp
                                     {
                                         //client is on the wrong network - RFC 2131 section 4.3.2
                                         //send nak
-                                        return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                                        return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                                     }
 
                                     //server has no record of this client so it MUST remain silent - RFC 2131 section 4.3.2
@@ -441,7 +441,7 @@ namespace DnsServerCore.Dhcp
                                 {
                                     //the client's notion of its IP address is not correct - RFC 2131
                                     //send nak
-                                    return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                                    return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                                 }
                             }
 
@@ -461,14 +461,14 @@ namespace DnsServerCore.Dhcp
                             {
                                 //no existing lease or offer available for client
                                 //send nak
-                                return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                                return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                             }
 
                             if (!request.RequestedIpAddress.Address.Equals(leaseOffer.Address))
                             {
                                 //requested ip is incorrect
                                 //send nak
-                                return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                                return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                             }
                         }
 
@@ -478,7 +478,7 @@ namespace DnsServerCore.Dhcp
                             scope.ReleaseLease(leaseOffer);
                             scope.RemoveOffer(leaseOffer);
                             //send nak
-                            return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                            return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                         }
 
                         if ((leaseOffer.Type == LeaseType.Dynamic) && scope.BlockLocallyAdministeredMacAddress(request))
@@ -487,7 +487,7 @@ namespace DnsServerCore.Dhcp
                             scope.ReleaseLease(leaseOffer);
                             scope.RemoveOffer(leaseOffer);
                             //send nak
-                            return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                            return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                         }
 
                         Lease reservedLease = scope.GetReservedLease(request);
@@ -499,7 +499,7 @@ namespace DnsServerCore.Dhcp
                                 scope.ReleaseLease(leaseOffer);
                                 scope.RemoveOffer(leaseOffer);
                                 //send nak
-                                return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                                return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                             }
                         }
                         else
@@ -510,7 +510,7 @@ namespace DnsServerCore.Dhcp
                                 scope.ReleaseLease(leaseOffer);
                                 scope.RemoveOffer(leaseOffer);
                                 //send nak
-                                return DhcpMessage.CreateReply(request, IPAddress.Any, IPAddress.Any, null, null, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
+                                return DhcpMessage.CreateNakReply(request, new DhcpOption[] { new DhcpMessageTypeOption(DhcpMessageType.Nak), new ServerIdentifierOption(serverIdentifierAddress), DhcpOption.CreateEndOption() });
                             }
                         }
 
