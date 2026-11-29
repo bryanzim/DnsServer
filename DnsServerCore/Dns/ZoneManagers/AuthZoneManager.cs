@@ -352,6 +352,31 @@ namespace DnsServerCore.Dns.ZoneManagers
                 throw new DnsServerException("The record type [" + unsupportedType.ToString() + "] is not supported by DNSSEC signed primary zones.");
         }
 
+        void RejectUnsupportedSynthesisForIncrementalTransfer(string zoneName, IReadOnlyList<IncrementalDifference> differences)
+        {
+            List<DnsResourceRecord> projected = new List<DnsResourceRecord>();
+            ListAllZoneRecords(zoneName, projected);
+
+            foreach (IncrementalDifference difference in differences)
+            {
+                foreach (DnsResourceRecord deleted in difference.DeletedRecords)
+                {
+                    for (int i = projected.Count - 1; i >= 0; i--)
+                    {
+                        if (projected[i].Equals(deleted))
+                        {
+                            projected.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+
+                projected.AddRange(difference.AddedRecords);
+            }
+
+            RejectUnsupportedSynthesisInSignedZoneRecords(projected);
+        }
+
         internal void LoadAndInitZone(AuthZoneInfo zoneInfo, IReadOnlyList<DnsResourceRecord> records)
         {
             ApexZone apexZone = zoneInfo.ApexZone;
@@ -3124,6 +3149,9 @@ namespace DnsServerCore.Dns.ZoneManagers
                 }
             }
 
+            //RFC 4035: refuse DNSKEY + unsigneable ANAME/ALIAS/APP before mutating the zone
+            RejectUnsupportedSynthesisInSignedZoneRecords(xfrRecords);
+
             //refuse the transfer before any name is removed or replaced
             foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> xfrEntry in xfrRecordsGroupedByDomain)
             {
@@ -3297,6 +3325,9 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             foreach (IncrementalDifference difference in differences)
                 RejectProhibitedIncrementalRecords(zoneName, difference.DeletedRecords, difference.AddedRecords, transferredRecords);
+
+            //RFC 4035: refuse a post-IXFR state that would combine DNSKEY with ANAME/ALIAS/APP
+            RejectUnsupportedSynthesisForIncrementalTransfer(zoneName, differences);
 
             foreach (IncrementalDifference difference in differences)
             {
