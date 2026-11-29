@@ -36,6 +36,7 @@
 		<ProjectReference Include="..\Apps\FailoverApp\FailoverApp.csproj" />
 		<ProjectReference Include="..\Apps\ZoneAliasApp\ZoneAliasApp.csproj" />
 		<ProjectReference Include="..\Apps\NxDomainOverrideApp\NxDomainOverrideApp.csproj" />
+		<ProjectReference Include="..\Apps\DefaultRecordsApp\DefaultRecordsApp.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>

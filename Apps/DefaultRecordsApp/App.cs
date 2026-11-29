@@ -146,6 +146,10 @@ namespace DefaultRecords
             if (!_enableDefaultRecords)
                 return response;
 
+            //RFC 4035: do not synthesize unsigned answers for DNSSEC-aware (DO) clients
+            if (request.DnssecOk)
+                return response;
+
             if (!response.AuthoritativeAnswer || (response.OPCODE != DnsOpcode.StandardQuery))
                 return response;
 
@@ -252,7 +256,7 @@ namespace DefaultRecords
             if (newAnswer.Count == response.Answer.Count)
                 return response;
 
-            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, DnsResponseCode.NoError, response.Question, newAnswer) { Tag = response.Tag };
+            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, DnsResponseCode.NoError, response.Question, newAnswer) { Tag = response.Tag };
         }
 
         #endregion
