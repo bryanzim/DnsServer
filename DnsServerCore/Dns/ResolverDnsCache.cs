@@ -78,6 +78,12 @@ namespace DnsServerCore.Dns
             }
         }
 
+        //RFC 4035 §3.1.6: echo CD from the client query; synthesized referrals are not AD
+        internal static DnsDatagram BuildClosestDelegationReferral(DnsDatagram request, DnsDatagram nsResponse, IReadOnlyList<DnsResourceRecord> authority, IReadOnlyList<DnsResourceRecord> additional)
+        {
+            return new DnsDatagram(request.Identifier, true, nsResponse.OPCODE, nsResponse.AuthoritativeAnswer, nsResponse.Truncation, nsResponse.RecursionDesired, nsResponse.RecursionAvailable, false, request.CheckingDisabled, nsResponse.RCODE, request.Question, null, authority, additional);
+        }
+
         private async Task<DnsDatagram> DnsApplicationQueryClosestDelegationAsync(DnsDatagram request)
         {
             if (_skipDnsAppAuthoritativeRequestHandlers || (_dnsServer.DnsApplicationManager.DnsAuthoritativeRequestHandlers.Count < 1) || (request.Question.Count != 1))
@@ -99,9 +105,9 @@ namespace DnsServerCore.Dns
                         if (nsResponse is not null)
                         {
                             if ((nsResponse.Answer.Count > 0) && (nsResponse.Answer[0].Type == DnsResourceRecordType.NS))
-                                return new DnsDatagram(request.Identifier, true, nsResponse.OPCODE, nsResponse.AuthoritativeAnswer, nsResponse.Truncation, nsResponse.RecursionDesired, nsResponse.RecursionAvailable, nsResponse.AuthenticData, nsResponse.CheckingDisabled, nsResponse.RCODE, request.Question, null, nsResponse.Answer, nsResponse.Additional);
+                                return BuildClosestDelegationReferral(request, nsResponse, nsResponse.Answer, nsResponse.Additional);
                             else if ((nsResponse.Authority.Count > 0) && (nsResponse.FindFirstAuthorityType() == DnsResourceRecordType.NS))
-                                return new DnsDatagram(request.Identifier, true, nsResponse.OPCODE, nsResponse.AuthoritativeAnswer, nsResponse.Truncation, nsResponse.RecursionDesired, nsResponse.RecursionAvailable, nsResponse.AuthenticData, nsResponse.CheckingDisabled, nsResponse.RCODE, request.Question, null, nsResponse.Authority, nsResponse.Additional);
+                                return BuildClosestDelegationReferral(request, nsResponse, nsResponse.Authority, nsResponse.Additional);
                         }
                     }
                     catch (DnsClientException ex)
