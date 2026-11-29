@@ -91,6 +91,26 @@ namespace DnsServerCore.Tests
             Assert.True(response.AuthenticData);
         }
 
+        [Fact]
+        public async Task FilteringAllAddressesSynthesizesNodataWithSoa()
+        {
+            DnsResourceRecord privateAddress = new DnsResourceRecord("www.example", DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("10.0.0.8")));
+            DnsResourceRecord soa = new DnsResourceRecord("example", DnsResourceRecordType.SOA, DnsClass.IN, 300, new DnsSOARecordData("ns.example", "hostmaster.example", 1, 3600, 900, 86400, 60));
+            DnsDatagram request = new DnsDatagram(3, false, DnsOpcode.StandardQuery, false, false, true, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord("www.example", DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232);
+            DnsDatagram upstream = new DnsDatagram(3, true, DnsOpcode.StandardQuery, false, false, true, true, true, false, DnsResponseCode.NoError, request.Question, [privateAddress], [soa], null, 1232, EDnsHeaderFlags.None);
+
+            DnsDatagram response = await _app.PostProcessAsync(request, _client, DnsTransportProtocol.Udp, upstream);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.Empty(response.Answer);
+            Assert.False(response.AuthenticData);
+            Assert.True(response.CheckingDisabled);
+            DnsResourceRecord authority = Assert.Single(response.Authority);
+            Assert.Equal(DnsResourceRecordType.SOA, authority.Type);
+            Assert.Equal(60u, authority.TTL); //RFC 2308: min(SOA TTL, MINIMUM)
+            Assert.Contains(response.EDNS.Options, option => option.Code == EDnsOptionCode.EXTENDED_DNS_ERROR);
+        }
+
         sealed class StubDns : IDnsServer
         {
             public StubDns(string folder)
@@ -109,7 +129,7 @@ namespace DnsServerCore.Tests
             public string ApplicationName => "dns-rebinding-test";
             public string ApplicationFolder { get; }
             public string ServerDomain => "ns.example";
-            public MailAddress ResponsiblePerson => null;
+            public MailAddress ResponsiblePerson => new MailAddress("hostadmin@ns.example");
             public IDnsCache DnsCache => null;
             public NetProxy Proxy => null;
             public IPv6Mode IPv6Mode => IPv6Mode.Enabled;

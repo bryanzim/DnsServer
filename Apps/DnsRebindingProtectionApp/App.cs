@@ -27,6 +27,7 @@ using System.Threading.Tasks;
 using TechnitiumLibrary;
 using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
+using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 using TechnitiumLibrary.Net.Dns.EDnsOptions;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
@@ -38,6 +39,7 @@ namespace DnsRebindingProtection
 
         readonly static JsonDocumentOptions _jsonParseOptions = new JsonDocumentOptions() { CommentHandling = JsonCommentHandling.Skip };
 
+        IDnsServer _dnsServer;
         bool _enableProtection;
         bool _enableEdeReport = true;
         NetworkAddress[] _bypassNetworks;
@@ -260,12 +262,48 @@ namespace DnsRebindingProtection
             return filtered is not null;
         }
 
+        private static DnsResourceRecord FindSoaRecord(IReadOnlyList<DnsResourceRecord> authority)
+        {
+            if (authority is null)
+                return null;
+
+            foreach (DnsResourceRecord record in authority)
+            {
+                if (record.Type == DnsResourceRecordType.SOA)
+                    return record;
+            }
+
+            return null;
+        }
+
+        private static IReadOnlyList<DnsResourceRecord> KeepOptRecords(IReadOnlyList<DnsResourceRecord> additional)
+        {
+            if (additional is null)
+                return null;
+
+            foreach (DnsResourceRecord record in additional)
+            {
+                if (record.Type == DnsResourceRecordType.OPT)
+                    return [record];
+            }
+
+            return null;
+        }
+
+        private DnsResourceRecord CreateFallbackSoa(string qname)
+        {
+            string mailbox = _dnsServer.ResponsiblePerson?.Address ?? ("hostadmin@" + _dnsServer.ServerDomain);
+            return new DnsResourceRecord(qname, DnsResourceRecordType.SOA, DnsClass.IN, 60, new DnsSOARecordData(_dnsServer.ServerDomain, mailbox, 1, 3600, 900, 86400, 60));
+        }
+
         #endregion
 
         #region public
 
         public async Task InitializeAsync(IDnsServer dnsServer, string config)
         {
+            _dnsServer = dnsServer;
+
             using JsonDocument jsonDocument = JsonDocument.Parse(config, _jsonParseOptions);
             JsonElement jsonConfig = jsonDocument.RootElement;
 
@@ -351,8 +389,20 @@ namespace DnsRebindingProtection
 
             if (answerChanged || additionalChanged)
             {
+                IReadOnlyList<DnsResourceRecord> newAnswer = answerChanged ? protectedAnswer : response.Answer;
+                IReadOnlyList<DnsResourceRecord> newAuthority = response.Authority;
+                IReadOnlyList<DnsResourceRecord> newAdditional = additionalChanged ? protectedAdditional : response.Additional;
+
+                //empty Answer after stripping every address → NODATA with SOA (RFC 2308), not an empty NoError
+                if (answerChanged && (newAnswer.Count == 0) && (response.Answer.Count > 0) && (response.RCODE == DnsResponseCode.NoError))
+                {
+                    DnsResourceRecord soa = FindSoaRecord(response.Authority) ?? CreateFallbackSoa(request.Question[0].Name);
+                    newAuthority = NegativeCache.WithNegativeCacheTtl([soa]);
+                    newAdditional = KeepOptRecords(response.Additional);
+                }
+
                 //RFC 4035: filtering mutates the answer, so clear AD and echo CD from the request
-                DnsDatagram newResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, response.RCODE, response.Question, answerChanged ? protectedAnswer : response.Answer, response.Authority, additionalChanged ? protectedAdditional : response.Additional) { Tag = response.Tag };
+                DnsDatagram newResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, response.RCODE, response.Question, newAnswer, newAuthority, newAdditional) { Tag = response.Tag };
 
                 if (_enableEdeReport && (newResponse.EDNS is not null))
                 {
