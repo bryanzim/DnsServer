@@ -41,6 +41,54 @@ namespace DnsServerCore.Tests
         }
 
         [Theory]
+        [InlineData("application/dns-message")]
+        [InlineData("application/dns-message;charset=utf-8")]
+        [InlineData("Application/DNS-Message; charset=utf-8")]
+        public void ContentTypeRecognizesDnsMessage(string contentType)
+        {
+            Assert.True(DnsServerCore.Dns.DnsServer.IsDnsMessageContentType(contentType));
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("application/json")]
+        [InlineData("text/plain")]
+        public void ContentTypeRejectsNonDnsMessage(string contentType)
+        {
+            Assert.False(DnsServerCore.Dns.DnsServer.IsDnsMessageContentType(contentType));
+        }
+
+        [Fact]
+        public async Task ValidPostWithContentTypeParametersIsHttp200()
+        {
+            const string zone = "doh-post-ctype.example";
+            _dns.CreateZone(zone);
+
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)]);
+            byte[] wire;
+            using (MemoryStream stream = new MemoryStream())
+            {
+                request.WriteTo(stream);
+                wire = stream.ToArray();
+            }
+
+            DefaultHttpContext context = new DefaultHttpContext();
+            context.Request.Method = "POST";
+            context.Request.Scheme = "https";
+            context.Request.Host = new HostString("dns.example");
+            context.Request.Path = "/dns-query";
+            context.Request.ContentType = "application/dns-message; charset=utf-8";
+            context.Request.Body = new MemoryStream(wire);
+            context.Response.Body = new MemoryStream();
+
+            await _dns.Server.ProcessDoHRequestAsync(context, CancellationToken.None);
+
+            Assert.Equal(200, context.Response.StatusCode);
+            Assert.Equal("application/dns-message", context.Response.ContentType);
+        }
+
+        [Theory]
         [InlineData("star", "*/*")]
         [InlineData("spaced", "text/html, application/dns-message")]
         [InlineData("qvalue", "application/dns-message;q=0.9")]
