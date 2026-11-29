@@ -195,7 +195,11 @@ namespace Dns64
             }
 
             if (!synthesizeAAAA)
-                return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, newAnswer, response.Authority, response.Additional) { Tag = response.Tag };
+            {
+                //RFC 4035: dropping excluded AAAA mutates the answer — clear AD and echo CD from the request
+                bool answerChanged = newAnswer.Count != response.Answer.Count;
+                return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, answerChanged ? false : response.AuthenticData, answerChanged ? request.CheckingDisabled : response.CheckingDisabled, response.RCODE, response.Question, newAnswer, response.Authority, response.Additional) { Tag = response.Tag };
+            }
 
             //side A lookup must keep the client's CD so DNSSEC validation matches the AAAA request
             DnsDatagram aRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [new DnsQuestionRecord(question.Name, DnsResourceRecordType.A, DnsClass.IN)]);

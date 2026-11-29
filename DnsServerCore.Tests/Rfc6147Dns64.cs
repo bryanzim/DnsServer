@@ -245,6 +245,29 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task FilteringExcludedAaaaWhileKeepingOthersClearsAuthenticData()
+        {
+            const string name = "mixed-exclude.example";
+            IPAddress kept = IPAddress.Parse("2001:db8::55");
+            IPAddress mapped = IPAddress.Parse("::ffff:192.0.2.1");
+            _dns.Answer = _ => throw new InvalidOperationException("A remaining non-excluded AAAA must not trigger synthesis.");
+
+            DnsDatagram request = new DnsDatagram(31, false, DnsOpcode.StandardQuery, false, false, true, false, false, true, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN)]);
+            DnsDatagram original = new DnsDatagram(31, true, DnsOpcode.StandardQuery, false, false, true, true, true, false, DnsResponseCode.NoError, request.Question, [
+                new DnsResourceRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN, 60, new DnsAAAARecordData(mapped)),
+                new DnsResourceRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN, 60, new DnsAAAARecordData(kept))
+            ]);
+
+            DnsDatagram response = await _app.PostProcessAsync(request, _client, DnsTransportProtocol.Udp, original);
+
+            Assert.Equal(0, _dns.DirectQueries);
+            Assert.False(response.AuthenticData);
+            Assert.True(response.CheckingDisabled);
+            DnsResourceRecord answer = Assert.Single(response.Answer);
+            Assert.Equal(kept, ((DnsAAAARecordData)answer.RDATA).Address);
+        }
+
+        [Fact]
         public async Task ReverseNameUnderThePrefixIsACnameToTheIpv4ReverseName()
         {
             IPAddress ipv4 = IPAddress.Parse("1.2.3.4");
