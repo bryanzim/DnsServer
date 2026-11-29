@@ -351,7 +351,8 @@ namespace DnsRebindingProtection
 
             if (answerChanged || additionalChanged)
             {
-                DnsDatagram newResponse = response.Clone(answerChanged ? protectedAnswer : response.Answer, response.Authority, additionalChanged ? protectedAdditional : response.Additional);
+                //RFC 4035: filtering mutates the answer, so clear AD and echo CD from the request
+                DnsDatagram newResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, response.RCODE, response.Question, answerChanged ? protectedAnswer : response.Answer, response.Authority, additionalChanged ? protectedAdditional : response.Additional) { Tag = response.Tag };
 
                 if (_enableEdeReport && (newResponse.EDNS is not null))
                 {
