@@ -4094,7 +4094,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                                     newAuthority.AddRange(authority);
                                     newAuthority.AddRange(nsecRecords);
 
-                                    authority = newAuthority;
+                                    //RFC 2308 §3 / RFC 9077: clamp SOA + NSEC/NSEC3 + covering RRSIGs together
+                                    authority = WithNegativeCacheTtl(newAuthority);
                                 }
                             }
                         }
@@ -4230,7 +4231,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                                     newAuthority.AddRange(authority);
                                     newAuthority.AddRange(nsecRecords);
 
-                                    authority = newAuthority;
+                                    //RFC 2308 §3 / RFC 9077: clamp SOA + NSEC/NSEC3 + covering RRSIGs together
+                                    authority = WithNegativeCacheTtl(newAuthority);
                                 }
                             }
                         }
