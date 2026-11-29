@@ -6642,21 +6642,29 @@ namespace DnsServerCore.Dns
         }
 
         //RFC 8767: stale / expiry-reset answers must not claim AD even when DnssecStatus is Secure
+        //RFC 4035 §3.2.3: RRSIG status does not affect AD; only non-RRSIG RRsets must be Secure
         internal static bool AreRecordsSecureAndFresh(IReadOnlyList<DnsResourceRecord> records)
         {
             if ((records is null) || (records.Count == 0))
                 return false;
 
+            bool sawNonRrsig = false;
+
             foreach (DnsResourceRecord record in records)
             {
+                if (record.IsStale || record.WasExpiryReset)
+                    return false;
+
+                if (record.Type == DnsResourceRecordType.RRSIG)
+                    continue;
+
                 if (record.DnssecStatus != DnssecStatus.Secure)
                     return false;
 
-                if (record.IsStale || record.WasExpiryReset)
-                    return false;
+                sawNonRrsig = true;
             }
 
-            return true;
+            return sawNonRrsig;
         }
 
         //RFC 4035 §3.2.3: AD requires all RRsets in Answer and Authority to be authentic (empty section is OK)

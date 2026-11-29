@@ -291,20 +291,8 @@ namespace DnsServerCore.Dns.ZoneManagers
 
         private static bool IsAuthenticData(IReadOnlyList<DnsResourceRecord> records)
         {
-            if ((records is null) || (records.Count == 0))
-                return false;
-
-            foreach (DnsResourceRecord record in records)
-            {
-                if (record.DnssecStatus != DnssecStatus.Secure)
-                    return false;
-
-                //RFC 4035 §3.2.3 / RFC 8767: stale or expiry-reset answers must not claim AD
-                if (record.IsStale || record.WasExpiryReset)
-                    return false;
-            }
-
-            return true;
+            //RFC 4035 §3.2.3 / RFC 8767: AD ignores RRSIG status; stale/expiry-reset still clear AD
+            return DnsServer.AreRecordsSecureAndFresh(records);
         }
 
         private static bool IsAuthenticResponse(IReadOnlyList<DnsResourceRecord> answer, IReadOnlyList<DnsResourceRecord> authority)
