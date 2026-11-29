@@ -2763,12 +2763,13 @@ namespace DnsServerCore.Dns.Zones
                         recordInfo.LastModified = DateTime.UtcNow;
                     }
 
-                    uint oldSoaMinimum = GetZoneSoaMinimum();
+                    //RFC 2308 §3 / RFC 9077: NSEC/NSEC3 TTLs track min(SOA TTL, MINIMUM)
+                    uint oldNegativeCacheTtl = GetZoneNegativeCacheTtl();
 
                     //setting new SOA
                     CommitAndIncrementSerial(null, records);
 
-                    if (oldSoaMinimum != newSoa.Minimum)
+                    if (oldNegativeCacheTtl != GetZoneNegativeCacheTtl())
                     {
                         switch (_dnssecStatus)
                         {
