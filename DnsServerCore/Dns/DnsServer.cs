@@ -2223,6 +2223,20 @@ namespace DnsServerCore.Dns
             return false;
         }
 
+        //RFC 8484: Content-Type is application/dns-message; HTTP parameters must not change the type
+        internal static bool IsDnsMessageContentType(string contentType)
+        {
+            if (string.IsNullOrEmpty(contentType))
+                return false;
+
+            string type = contentType.Trim();
+            int semicolon = type.IndexOf(';');
+            if (semicolon >= 0)
+                type = type.Substring(0, semicolon).Trim();
+
+            return type.Equals("application/dns-message", StringComparison.OrdinalIgnoreCase);
+        }
+
         //RFC 8467 recommends 468-octet response padding blocks on encrypted transports
         internal const int EdnsResponsePaddingBlockSize = 468;
 
@@ -2341,6 +2355,32 @@ namespace DnsServerCore.Dns
                 return response;
 
             return EnsureEdnsResponsePadding(response, EdnsResponsePaddingBlockSize, reservedTrailerBytes);
+        }
+
+        //RFC 7873 §5.2.3 / §5.3: early error replies must still echo COOKIE when the query carried a Client Cookie
+        DnsDatagram CreateEarlyExitResponse(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, DnsOpcode opcode, DnsResponseCode rcode, IReadOnlyList<EDnsOption> seedOptions = null)
+        {
+            ushort udpPayloadSize = request.EDNS is null ? ushort.MinValue : _udpPayloadSize;
+            IReadOnlyList<EDnsOption> options = seedOptions;
+
+            if (request.EDNS is not null)
+            {
+                switch (DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption))
+                {
+                    case DnsCookies.CookieCheck.ClientOnly:
+                    case DnsCookies.CookieCheck.Valid:
+                    case DnsCookies.CookieCheck.BadCookie:
+                        if ((cookieOption is not null) && ((options is null) || !ContainsOption(options, EDnsOptionCode.COOKIE)))
+                        {
+                            List<EDnsOption> list = options is null ? new List<EDnsOption>(1) : new List<EDnsOption>(options);
+                            list.Add(DnsCookies.ToOption(cookieOption));
+                            options = list;
+                        }
+                        break;
+                }
+            }
+
+            return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, opcode, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, rcode, request.Question, null, null, null, udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative }, protocol);
         }
 
         //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
@@ -3018,7 +3058,7 @@ namespace DnsServerCore.Dns
                         break;
 
                     case "POST":
-                        if (!string.Equals(request.Headers.ContentType, "application/dns-message", StringComparison.OrdinalIgnoreCase))
+                        if (!IsDnsMessageContentType(request.Headers.ContentType))
                         {
                             response.StatusCode = 415;
                             await response.WriteAsync("Unsupported Media Type", cancellationToken);
@@ -3168,7 +3208,7 @@ namespace DnsServerCore.Dns
                             return null; //drop request
 
                         case DnsRequestControllerAction.DropWithRefused:
-                            return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative }, protocol); //drop request with refused
+                            return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, DnsOpcode.StandardQuery, DnsResponseCode.Refused); //drop request with refused
                     }
                 }
                 catch (Exception ex)
@@ -3184,32 +3224,32 @@ namespace DnsServerCore.Dns
                     _log.Write(remoteEP, protocol, request.ParsingException);
 
                 //format error response
-                return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative }, protocol);
+                return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.FormatError);
             }
 
             //check for invalid domain name
             foreach (DnsQuestionRecord question in request.Question)
             {
                 if (!DnsClient.IsDomainNameValid(question.Name))
-                    return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative }, protocol);
+                    return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.FormatError);
             }
 
             if (request.EDNS is not null)
             {
                 if (request.EDNS.Version != 0)
-                    return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.BADVERS, request.Question, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative }, protocol);
+                    return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.BADVERS);
 
                 //COOKIE checks apply with or without TSIG (RFC 7873)
                 switch (DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption))
                 {
                     case DnsCookies.CookieCheck.Malformed:
-                        return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative }, protocol);
+                        return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.FormatError);
 
                     case DnsCookies.CookieCheck.BadCookie:
                         //RFC 7873 §5.2.3: over TCP/DoT/DoH, process the query and return a fresh cookie
                         //UdpProxy is still UDP on the wire from the client's perspective
                         if ((protocol == DnsTransportProtocol.Udp) || (protocol == DnsTransportProtocol.UdpProxy))
-                            return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.BADCOOKIE, request.Question, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [DnsCookies.ToOption(cookieOption)]) { Tag = DnsServerResponseType.Authoritative }, protocol);
+                            return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.BADCOOKIE, [DnsCookies.ToOption(cookieOption)]);
 
                         break;
                 }
