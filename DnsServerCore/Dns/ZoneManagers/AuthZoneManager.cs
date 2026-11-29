@@ -326,12 +326,40 @@ namespace DnsServerCore.Dns.ZoneManagers
             return minExpiryTtl;
         }
 
+        //RFC 4035: ANAME/ALIAS/APP synthesis cannot be signed — refuse loading them into DNSSEC-signed zones
+        static void RejectUnsupportedSynthesisInSignedZoneRecords(IReadOnlyList<DnsResourceRecord> records)
+        {
+            bool hasDnsKey = false;
+            DnsResourceRecordType unsupportedType = DnsResourceRecordType.Unknown;
+
+            foreach (DnsResourceRecord record in records)
+            {
+                switch (record.Type)
+                {
+                    case DnsResourceRecordType.DNSKEY:
+                        hasDnsKey = true;
+                        break;
+
+                    case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
+                    case DnsResourceRecordType.APP:
+                        unsupportedType = record.Type;
+                        break;
+                }
+            }
+
+            if (hasDnsKey && (unsupportedType != DnsResourceRecordType.Unknown))
+                throw new DnsServerException("The record type [" + unsupportedType.ToString() + "] is not supported by DNSSEC signed primary zones.");
+        }
+
         internal void LoadAndInitZone(AuthZoneInfo zoneInfo, IReadOnlyList<DnsResourceRecord> records)
         {
             ApexZone apexZone = zoneInfo.ApexZone;
             List<DnsResourceRecord> recordsMovedToChild = new List<DnsResourceRecord>();
             List<string> childZonesToSave = new List<string>();
             List<KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>>> namesForChildZones = new List<KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>>>();
+
+            RejectUnsupportedSynthesisInSignedZoneRecords(records);
 
             //load records
             foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> zoneEntry in DnsResourceRecord.GroupRecords(records))
