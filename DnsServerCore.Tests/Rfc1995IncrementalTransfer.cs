@@ -121,6 +121,28 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void UdpIxfrOverflowKeepsCookieAndExpireOptions()
+        {
+            const string zone = "ixfr-udp-options.example";
+            DnsResourceRecord currentSoa = new DnsResourceRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns." + zone, "hostmaster." + zone, 7, 3600, 600, 86400, 60));
+            byte[] cookie = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24];
+            EDnsOption cookieOption = new EDnsOption(EDnsOptionCode.COOKIE, new EDnsUnknownOptionData(cookie));
+            EDnsOption expireOption = new EDnsOption(EDnsOptionCode.EDNS_EXPIRE, new EDnsExpireOptionData(86400u));
+
+            DnsDatagram request = new DnsDatagram(8, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.IXFR, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK, options: [cookieOption]);
+            DnsDatagram oversized = new DnsDatagram(8, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError, request.Question, [currentSoa], null, null, 1232, EDnsHeaderFlags.DNSSEC_OK, [cookieOption, expireOption]);
+
+            DnsDatagram truncated = DnsServer.CreateIxfrUdpOverflowResponse(request, oversized, 1232);
+
+            Assert.False(truncated.Truncation);
+            Assert.True(truncated.DnssecOk);
+            Assert.NotNull(truncated.EDNS);
+            Assert.Contains(truncated.EDNS.Options, option => option.Code == EDnsOptionCode.COOKIE);
+            Assert.Contains(truncated.EDNS.Options, option => option.Code == EDnsOptionCode.EDNS_EXPIRE);
+            Assert.Equal(86400u, ((EDnsExpireOptionData)Assert.Single(truncated.EDNS.Options, option => option.Code == EDnsOptionCode.EDNS_EXPIRE).Data).Expire);
+        }
+
+        [Fact]
         public async Task SignedUdpIxfrOverflowStaysSignedWithASingleSoa()
         {
             const string zone = "ixfr-tsig-overflow.example";

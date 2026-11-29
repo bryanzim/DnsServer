@@ -2398,6 +2398,7 @@ namespace DnsServerCore.Dns
         }
 
         //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
+        //RFC 7873 / 7314: keep COOKIE / EXPIRE (and other) options from the oversized reply, like CreateUdpTruncatedResponse
         internal static DnsDatagram CreateIxfrUdpOverflowResponse(DnsDatagram request, DnsDatagram oversizedResponse, ushort udpPayloadSize)
         {
             DnsResourceRecord currentSoa = null;
@@ -2416,8 +2417,9 @@ namespace DnsServerCore.Dns
 
             IReadOnlyList<DnsResourceRecord> answer = currentSoa is null ? null : [currentSoa];
             ushort payload = request.EDNS is null ? ushort.MinValue : udpPayloadSize;
+            IReadOnlyList<EDnsOption> options = (oversizedResponse.EDNS is null) || (oversizedResponse.EDNS.Options.Count == 0) ? null : oversizedResponse.EDNS.Options;
 
-            return new DnsDatagram(request.Identifier, true, request.OPCODE, oversizedResponse.AuthoritativeAnswer, false, request.RecursionDesired, oversizedResponse.RecursionAvailable, oversizedResponse.AuthenticData, request.CheckingDisabled, oversizedResponse.RCODE, request.Question, answer, null, null, payload, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+            return new DnsDatagram(request.Identifier, true, request.OPCODE, oversizedResponse.AuthoritativeAnswer, false, request.RecursionDesired, oversizedResponse.RecursionAvailable, oversizedResponse.AuthenticData, request.CheckingDisabled, oversizedResponse.RCODE, request.Question, answer, null, null, payload, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
         }
 
         //RFC 8945: keep TSIG on truncated/overflow UDP replies when the request was signed
