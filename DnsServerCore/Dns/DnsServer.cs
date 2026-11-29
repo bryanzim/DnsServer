@@ -6658,6 +6658,24 @@ namespace DnsServerCore.Dns
             return true;
         }
 
+        //RFC 4035 §3.2.3: AD requires all RRsets in Answer and Authority to be authentic (empty section is OK)
+        internal static bool AreResponseSectionsSecureAndFresh(IReadOnlyList<DnsResourceRecord> answer, IReadOnlyList<DnsResourceRecord> authority)
+        {
+            bool hasAnswer = (answer is not null) && (answer.Count > 0);
+            bool hasAuthority = (authority is not null) && (authority.Count > 0);
+
+            if (!hasAnswer && !hasAuthority)
+                return false;
+
+            if (hasAnswer && !AreRecordsSecureAndFresh(answer))
+                return false;
+
+            if (hasAuthority && !AreRecordsSecureAndFresh(authority))
+                return false;
+
+            return true;
+        }
+
         internal DnsDatagram PrepareRecursiveResolveResponse(DnsDatagram request, RecursiveResolveResponse resolveResponse)
         {
             //get a tailored response for the request
@@ -6805,13 +6823,8 @@ namespace DnsServerCore.Dns
                 }
             }
 
-            //RFC 4035 §3.2.3 / RFC 8767: AD only when Secure and not stale/expiry-reset (match CacheZoneManager.IsAuthenticData)
-            bool authenticData = false;
-
-            if (response.Answer.Count > 0)
-                authenticData = AreRecordsSecureAndFresh(response.Answer);
-            else if (response.Authority.Count > 0)
-                authenticData = AreRecordsSecureAndFresh(response.Authority);
+            //RFC 4035 §3.2.3 / RFC 8767: AD only when Answer and Authority are Secure and fresh
+            bool authenticData = AreResponseSectionsSecureAndFresh(response.Answer, response.Authority);
 
             DnsDatagram finalResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, true, true, authenticData, checkingDisabled, rCode, request.Question, answer, authority, additional);
             DnsDatagramMetadata metadata = response.Metadata;

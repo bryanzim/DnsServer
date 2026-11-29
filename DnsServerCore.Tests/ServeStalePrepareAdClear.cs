@@ -49,6 +49,29 @@ namespace DnsServerCore.Tests
             Assert.True(prepared.AuthenticData);
         }
 
+        [Fact]
+        public void StaleAuthorityProofClearsAuthenticDataDespiteFreshAnswer()
+        {
+            const string name = "www.prepare-stale-auth.example";
+            DnsResourceRecord address = new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.74")));
+            DnsResourceRecord nsec = new DnsResourceRecord(name, DnsResourceRecordType.NSEC, DnsClass.IN, 30, new DnsNSECRecordData("z." + name, [DnsResourceRecordType.A, DnsResourceRecordType.RRSIG, DnsResourceRecordType.NSEC]));
+            DnsDatagram cacheResponse = new DnsDatagram(0, true, DnsOpcode.StandardQuery, false, false, true, true, true, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)], [address], [nsec], null, 1232, EDnsHeaderFlags.DNSSEC_OK);
+            cacheResponse.SetDnssecStatusForAllRecords(DnssecStatus.Secure);
+
+            address.SetExpiry(300, 86400, 3600, 30);
+            nsec.SetExpiry(30, 86400, 3600, 30);
+            nsec.ResetExpiry(30);
+            Assert.True(DnsServer.AreRecordsSecureAndFresh(cacheResponse.Answer));
+            Assert.False(DnsServer.AreRecordsSecureAndFresh(cacheResponse.Authority));
+            Assert.False(DnsServer.AreResponseSectionsSecureAndFresh(cacheResponse.Answer, cacheResponse.Authority));
+
+            DnsDatagram prepared = _dns.Server.PrepareRecursiveResolveResponse(DnssecQuery(3, name), new DnsServer.RecursiveResolveResponse(cacheResponse, cacheResponse));
+
+            Assert.False(prepared.AuthenticData);
+            Assert.NotNull(DnsTest.Find(prepared.Answer, DnsResourceRecordType.A, name));
+            Assert.NotNull(DnsTest.Find(prepared.Authority, DnsResourceRecordType.NSEC, name));
+        }
+
         static DnsDatagram SecureAnswer(string name, DnsResourceRecord address)
         {
             DnsDatagram response = new DnsDatagram(0, true, DnsOpcode.StandardQuery, false, false, true, true, true, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)], [address], null, null, 1232, EDnsHeaderFlags.DNSSEC_OK);

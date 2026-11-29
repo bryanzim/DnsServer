@@ -309,10 +309,8 @@ namespace DnsServerCore.Dns.ZoneManagers
 
         private static bool IsAuthenticResponse(IReadOnlyList<DnsResourceRecord> answer, IReadOnlyList<DnsResourceRecord> authority)
         {
-            if ((answer is not null) && (answer.Count > 0))
-                return IsAuthenticData(answer);
-
-            return IsAuthenticData(authority);
+            //RFC 4035 §3.2.3: AD requires all RRsets in Answer and Authority to be authentic
+            return DnsServer.AreResponseSectionsSecureAndFresh(answer, authority);
         }
 
         private void CacheMaintenanceTimerCallback(object state)
@@ -1113,6 +1111,15 @@ namespace DnsServerCore.Dns.ZoneManagers
                                 record.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
                         }
 
+                        if (authority is not null)
+                        {
+                            foreach (DnsResourceRecord record in authority)
+                            {
+                                if (record.IsStale)
+                                    record.ResetExpiry(_serveStaleResetTtl);
+                            }
+                        }
+
                         if (additional is not null)
                         {
                             foreach (DnsResourceRecord record in additional)
@@ -1169,7 +1176,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                         }
                     }
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && IsAuthenticData(answer), request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer, authority, additional, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && IsAuthenticResponse(answer, authority), request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer, authority, additional, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
                 }
             }
 
@@ -1215,6 +1222,15 @@ namespace DnsServerCore.Dns.ZoneManagers
                             if (record.IsStale)
                                 record.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
                         }
+
+                        if (authority is not null)
+                        {
+                            foreach (DnsResourceRecord record in authority)
+                            {
+                                if (record.IsStale)
+                                    record.ResetExpiry(_serveStaleResetTtl);
+                            }
+                        }
                     }
 
                     EDnsOption[] options = null;
@@ -1225,7 +1241,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                             options = [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.StaleAnswer, record.Name.ToLowerInvariant() + " " + record.Type.ToString() + " " + record.Class.ToString()))];
                     }
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && IsAuthenticData(answer), request.CheckingDisabled, rCode, request.Question, answer, authority, null, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && IsAuthenticResponse(answer, authority), request.CheckingDisabled, rCode, request.Question, answer, authority, null, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
                 }
             }
 
