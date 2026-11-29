@@ -2273,17 +2273,28 @@ namespace DnsServerCore.Dns
             return blockSize - remainder;
         }
 
-        //RFC 8945: TSIG is last in Additional; measure the on-wire trailer so padding-then-sign still aligns (RFC 7830)
+        //RFC 8945: TSIG is last in Additional; measure the on-wire trailer so padding-then-sign still aligns (RFC 7830).
+        //Only the first datagram is written/padded; avoid SignResponse walking a full XFR _nextDatagram chain.
+        internal static DnsDatagram FirstMessageOnly(DnsDatagram response)
+        {
+            if (response.NextDatagram is null)
+                return response;
+
+            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, response.Answer, response.Authority, response.Additional) { Tag = response.Tag };
+        }
+
         internal static int MeasureTsigResponseTrailerLength(DnsDatagram unsignedResponse, DnsDatagram signedRequest, IReadOnlyDictionary<string, TsigKey> tsigKeys)
         {
+            DnsDatagram firstMessage = FirstMessageOnly(unsignedResponse);
+
             int unsignedSize;
             using (MemoryStream stream = new MemoryStream())
             {
-                unsignedResponse.WriteTo(stream);
+                firstMessage.WriteTo(stream);
                 unsignedSize = (int)stream.Length;
             }
 
-            DnsDatagram signedProbe = unsignedResponse.SignResponse(signedRequest, tsigKeys);
+            DnsDatagram signedProbe = firstMessage.SignResponse(signedRequest, tsigKeys);
             int signedSize;
             using (MemoryStream stream = new MemoryStream())
             {

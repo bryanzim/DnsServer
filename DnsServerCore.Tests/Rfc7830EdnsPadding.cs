@@ -86,6 +86,46 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void FirstMessageOnlyDropsXfrChain()
+        {
+            DnsDatagram first = new DnsDatagram(1, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("xfr.example", DnsResourceRecordType.AXFR, DnsClass.IN)], [new DnsResourceRecord("xfr.example", DnsResourceRecordType.SOA, DnsClass.IN, 60, new DnsSOARecordData("ns.xfr.example", "hostmaster.xfr.example", 1, 3600, 600, 86400, 60))]);
+            DnsDatagram second = new DnsDatagram(1, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError, first.Question, [new DnsResourceRecord("www.xfr.example", DnsResourceRecordType.A, DnsClass.IN, 60, new DnsARecordData(IPAddress.Parse("192.0.2.1")))]);
+            first.NextDatagram = second;
+
+            DnsDatagram only = DnsServerCore.Dns.DnsServer.FirstMessageOnly(first);
+
+            Assert.Null(only.NextDatagram);
+            Assert.Same(first.Answer[0], only.Answer[0]);
+            Assert.NotNull(first.NextDatagram);
+        }
+
+        [Fact]
+        public void MeasureTsigTrailerIgnoresXfrChain()
+        {
+            const string keyName = "xfr-pad-key.example";
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            Dictionary<string, TsigKey> keys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            DnsDatagram first = new DnsDatagram(1, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("xfr.example", DnsResourceRecordType.AXFR, DnsClass.IN)], [new DnsResourceRecord("xfr.example", DnsResourceRecordType.SOA, DnsClass.IN, 60, new DnsSOARecordData("ns.xfr.example", "hostmaster.xfr.example", 1, 3600, 600, 86400, 60))], udpPayloadSize: 1232);
+            DnsDatagram second = new DnsDatagram(1, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError, first.Question, [new DnsResourceRecord("www.xfr.example", DnsResourceRecordType.A, DnsClass.IN, 60, new DnsARecordData(IPAddress.Parse("192.0.2.1")))]);
+            first.NextDatagram = second;
+
+            DnsDatagram signedRequest;
+            using (MemoryStream write = new MemoryStream())
+            {
+                new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, first.Question).SignRequest(key, 300).WriteTo(write);
+                write.Position = 0;
+                signedRequest = DnsDatagram.ReadFrom(write);
+            }
+
+            int chained = DnsServerCore.Dns.DnsServer.MeasureTsigResponseTrailerLength(first, signedRequest, keys);
+            int firstOnly = DnsServerCore.Dns.DnsServer.MeasureTsigResponseTrailerLength(DnsServerCore.Dns.DnsServer.FirstMessageOnly(first), signedRequest, keys);
+
+            Assert.Equal(firstOnly, chained);
+            Assert.True(chained > 0);
+        }
+
+        [Fact]
         public async Task PaddedTlsBadVersReplyIsAligned()
         {
             DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("badvers-pad.example", DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, options: [new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[8]))]);
