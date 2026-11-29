@@ -298,6 +298,10 @@ namespace DnsServerCore.Dns.ZoneManagers
             {
                 if (record.DnssecStatus != DnssecStatus.Secure)
                     return false;
+
+                //RFC 4035 §3.2.3 / RFC 8767: stale or expiry-reset answers must not claim AD
+                if (record.IsStale || record.WasExpiryReset)
+                    return false;
             }
 
             return true;
@@ -984,9 +988,10 @@ namespace DnsServerCore.Dns.ZoneManagers
                             }
                         }
 
+                        bool isStaleSpecialAnswer = firstRR.WasExpiryReset || firstRR.IsStale;
                         IReadOnlyList<EDnsOption> specialOptions;
 
-                        if (firstRR.WasExpiryReset || firstRR.IsStale)
+                        if (isStaleSpecialAnswer)
                         {
                             List<EDnsOption> newOptions = new List<EDnsOption>(dnsSpecialCacheRecord.EDnsOptions.Count + 1);
 
@@ -1035,7 +1040,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                         {
                             bool authenticData = false;
 
-                            if (dnsSpecialCacheRecord.Type == DnsSpecialCacheRecordType.NegativeCache)
+                            //stale negative answers keep EDE Stale* but must not set AD (RFC 8767 / 4035)
+                            if (!isStaleSpecialAnswer && (dnsSpecialCacheRecord.Type == DnsSpecialCacheRecordType.NegativeCache))
                             {
                                 if (request.CheckingDisabled)
                                     authenticData = IsAuthenticResponse(dnsSpecialCacheRecord.OriginalAnswer, dnsSpecialCacheRecord.OriginalAuthority);
