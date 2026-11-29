@@ -258,8 +258,118 @@ namespace DnsRebindingProtection
                 }
             }
 
+            //RFC 4035: rewritten/removed A/AAAA/SVCB must not keep covering RRSIGs (SplitHorizon pattern)
+            if (filtered is not null)
+                filtered = DropCoveringAddressSignatures(filtered, answer);
+
             protectedAnswer = filtered;
             return filtered is not null;
+        }
+
+        private static List<DnsResourceRecord> DropCoveringAddressSignatures(List<DnsResourceRecord> filtered, IReadOnlyList<DnsResourceRecord> original)
+        {
+            List<DnsResourceRecord> result = null;
+
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                DnsResourceRecord record = filtered[i];
+                if ((record.Type == DnsResourceRecordType.RRSIG) && IsOrphanedAddressSignature(record, filtered, original))
+                {
+                    if (result is null)
+                    {
+                        result = new List<DnsResourceRecord>(filtered.Count);
+                        for (int j = 0; j < i; j++)
+                            result.Add(filtered[j]);
+                    }
+
+                    continue;
+                }
+
+                result?.Add(record);
+            }
+
+            return result ?? filtered;
+        }
+
+        private static bool IsOrphanedAddressSignature(DnsResourceRecord rrsig, IReadOnlyList<DnsResourceRecord> filtered, IReadOnlyList<DnsResourceRecord> original)
+        {
+            if (rrsig.RDATA is not DnsRRSIGRecordData signature)
+                return false;
+
+            switch (signature.TypeCovered)
+            {
+                case DnsResourceRecordType.A:
+                case DnsResourceRecordType.AAAA:
+                case DnsResourceRecordType.SVCB:
+                case DnsResourceRecordType.HTTPS:
+                    break;
+
+                default:
+                    return false;
+            }
+
+            return !SameRrSet(original, filtered, rrsig.Name, signature.TypeCovered);
+        }
+
+        private static bool SameRrSet(IReadOnlyList<DnsResourceRecord> left, IReadOnlyList<DnsResourceRecord> right, string name, DnsResourceRecordType type)
+        {
+            int leftCount = 0;
+            int rightCount = 0;
+
+            foreach (DnsResourceRecord record in left)
+            {
+                if ((record.Type == type) && record.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    leftCount++;
+            }
+
+            foreach (DnsResourceRecord record in right)
+            {
+                if ((record.Type == type) && record.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    rightCount++;
+            }
+
+            if (leftCount != rightCount)
+                return false;
+
+            //RDATA identity: any missing/replaced member means the RRset changed
+            foreach (DnsResourceRecord leftRecord in left)
+            {
+                if ((leftRecord.Type != type) || !leftRecord.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                bool found = false;
+
+                foreach (DnsResourceRecord rightRecord in right)
+                {
+                    if ((rightRecord.Type != type) || !rightRecord.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (ReferenceEquals(leftRecord, rightRecord) || ((leftRecord.RDATA is not null) && leftRecord.RDATA.Equals(rightRecord.RDATA)))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found)
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsEffectivelyEmptyAnswer(IReadOnlyList<DnsResourceRecord> answer)
+        {
+            if ((answer is null) || (answer.Count == 0))
+                return true;
+
+            foreach (DnsResourceRecord record in answer)
+            {
+                if (record.Type != DnsResourceRecordType.RRSIG)
+                    return false;
+            }
+
+            return true;
         }
 
         private static DnsResourceRecord FindSoaRecord(IReadOnlyList<DnsResourceRecord> authority)
@@ -393,9 +503,10 @@ namespace DnsRebindingProtection
                 IReadOnlyList<DnsResourceRecord> newAuthority = response.Authority;
                 IReadOnlyList<DnsResourceRecord> newAdditional = additionalChanged ? protectedAdditional : response.Additional;
 
-                //empty Answer after stripping every address → NODATA with SOA (RFC 2308), not an empty NoError
-                if (answerChanged && (newAnswer.Count == 0) && (response.Answer.Count > 0) && (response.RCODE == DnsResponseCode.NoError))
+                //empty Answer (or only leftover RRSIGs) after stripping every address → NODATA with SOA (RFC 2308)
+                if (answerChanged && IsEffectivelyEmptyAnswer(newAnswer) && (response.Answer.Count > 0) && (response.RCODE == DnsResponseCode.NoError))
                 {
+                    newAnswer = [];
                     DnsResourceRecord soa = FindSoaRecord(response.Authority) ?? CreateFallbackSoa(request.Question[0].Name);
                     newAuthority = NegativeCache.WithNegativeCacheTtl([soa]);
                     newAdditional = KeepOptRecords(response.Additional);

@@ -111,6 +111,42 @@ namespace DnsServerCore.Tests
             Assert.Contains(response.EDNS.Options, option => option.Code == EDnsOptionCode.EXTENDED_DNS_ERROR);
         }
 
+        [Fact]
+        public async Task FilteringPrivateAddressUnderDoDropsCoveringRrSigAndKeepsPublic()
+        {
+            DnsResourceRecord privateAddress = new DnsResourceRecord("www.example", DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.168.1.10")));
+            DnsResourceRecord publicAddress = new DnsResourceRecord("www.example", DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("198.51.100.10")));
+            DnsResourceRecord signature = new DnsResourceRecord("www.example", DnsResourceRecordType.RRSIG, DnsClass.IN, 300, new DnsRRSIGRecordData(DnsResourceRecordType.A, DnssecAlgorithm.ECDSAP256SHA256, 2, 300, 0, 0, 1, "ns.example", new byte[64]));
+            DnsDatagram request = new DnsDatagram(4, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("www.example", DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+            DnsDatagram upstream = new DnsDatagram(4, true, DnsOpcode.StandardQuery, false, false, true, true, true, false, DnsResponseCode.NoError, request.Question, [privateAddress, publicAddress, signature], null, null, 1232, EDnsHeaderFlags.DNSSEC_OK);
+
+            DnsDatagram response = await _app.PostProcessAsync(request, _client, DnsTransportProtocol.Udp, upstream);
+
+            Assert.False(response.AuthenticData);
+            DnsResourceRecord answer = Assert.Single(response.Answer);
+            Assert.Equal(DnsResourceRecordType.A, answer.Type);
+            Assert.Equal(IPAddress.Parse("198.51.100.10"), ((DnsARecordData)answer.RDATA).Address);
+            Assert.DoesNotContain(response.Answer, record => record.Type == DnsResourceRecordType.RRSIG);
+        }
+
+        [Fact]
+        public async Task FilteringAllAddressesUnderDoSynthesizesNodataDespiteRrSig()
+        {
+            DnsResourceRecord privateAddress = new DnsResourceRecord("www.example", DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("10.0.0.9")));
+            DnsResourceRecord signature = new DnsResourceRecord("www.example", DnsResourceRecordType.RRSIG, DnsClass.IN, 300, new DnsRRSIGRecordData(DnsResourceRecordType.A, DnssecAlgorithm.ECDSAP256SHA256, 2, 300, 0, 0, 1, "ns.example", new byte[64]));
+            DnsResourceRecord soa = new DnsResourceRecord("example", DnsResourceRecordType.SOA, DnsClass.IN, 300, new DnsSOARecordData("ns.example", "hostmaster.example", 1, 3600, 900, 86400, 60));
+            DnsDatagram request = new DnsDatagram(5, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("www.example", DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+            DnsDatagram upstream = new DnsDatagram(5, true, DnsOpcode.StandardQuery, false, false, true, true, true, false, DnsResponseCode.NoError, request.Question, [privateAddress, signature], [soa], null, 1232, EDnsHeaderFlags.DNSSEC_OK);
+
+            DnsDatagram response = await _app.PostProcessAsync(request, _client, DnsTransportProtocol.Udp, upstream);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.Empty(response.Answer);
+            Assert.False(response.AuthenticData);
+            Assert.Equal(DnsResourceRecordType.SOA, Assert.Single(response.Authority).Type);
+            Assert.DoesNotContain(response.Answer, record => record.Type == DnsResourceRecordType.RRSIG);
+        }
+
         sealed class StubDns : IDnsServer
         {
             public StubDns(string folder)
