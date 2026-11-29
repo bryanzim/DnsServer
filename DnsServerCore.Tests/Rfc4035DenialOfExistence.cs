@@ -106,6 +106,67 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task Nsec3WildcardNodataCoversTheNextCloserName()
+        {
+            const string zone = "wild-nsec3-next.example";
+            _dns.CreateZone(zone);
+            SetSoa(zone, 7200, 60);
+            _dns.Add(zone, "*." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.59")));
+            _dns.Add(zone, "m." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.60")));
+            Sign(zone, true);
+
+            string qname = "a.b." + zone;
+            DnsDatagram nodata = await _dns.QueryAsync(qname, DnsResourceRecordType.AAAA, true);
+
+            Assert.Equal(DnsResponseCode.NoError, nodata.RCODE);
+            Assert.Null(DnsTest.Find(nodata.Answer, DnsResourceRecordType.AAAA));
+            Assert.True(CountType(nodata.Authority, DnsResourceRecordType.NSEC3) >= 2, DnsTest.Describe(nodata));
+
+            DnsResourceRecord nsec3Param = Assert.Single(_dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.NSEC3PARAM));
+            DnsNSEC3PARAMRecordData param = (DnsNSEC3PARAMRecordData)nsec3Param.RDATA;
+            string nextCloser = DnsNSEC3RecordData.GetNextCloserName(qname, zone);
+            Assert.Equal("b." + zone, nextCloser, ignoreCase: true);
+
+            string nextCloserHash = param.ComputeHashedOwnerNameBase32HexString(nextCloser) + "." + zone;
+            Assert.True(AuthorityCovers(nodata.Authority, nextCloserHash), "expected cover of next-closer " + nextCloserHash + "; " + DnsTest.Describe(nodata));
+
+            Assert.Equal(60u, DnsTest.Find(nodata.Authority, DnsResourceRecordType.SOA, zone).TTL);
+            Assert.All(nodata.Authority, record =>
+            {
+                if ((record.Type == DnsResourceRecordType.NSEC3) || ((record.Type == DnsResourceRecordType.RRSIG) && (record.RDATA is DnsRRSIGRecordData sig) && (sig.TypeCovered == DnsResourceRecordType.NSEC3)))
+                    Assert.Equal(60u, record.TTL);
+            });
+        }
+
+        static bool AuthorityCovers(IReadOnlyList<DnsResourceRecord> authority, string hashedOwnerName)
+        {
+            foreach (DnsResourceRecord record in authority)
+            {
+                if (record.Type != DnsResourceRecordType.NSEC3)
+                    continue;
+
+                DnsNSEC3RecordData nsec3 = (DnsNSEC3RecordData)record.RDATA;
+                string next = nsec3.NextHashedOwnerName + "." + zoneNameFrom(record.Name);
+                if (DnsNSECRecordData.IsDomainCovered(record.Name, next, hashedOwnerName))
+                    return true;
+            }
+
+            return false;
+        }
+
+        static string zoneNameFrom(string nsec3OwnerName)
+        {
+            int dot = nsec3OwnerName.IndexOf('.');
+            return dot < 0 ? "" : nsec3OwnerName[(dot + 1)..];
+        }
+
+        void SetSoa(string zone, uint ttl, uint minimum)
+        {
+            DnsSOARecordData current = (DnsSOARecordData)_dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0].RDATA;
+            _dns.Set(zone, zone, DnsResourceRecordType.SOA, new DnsSOARecordData(current.PrimaryNameServer, current.ResponsiblePerson, current.Serial, current.Refresh, current.Retry, current.Expire, minimum), ttl);
+        }
+
+        [Fact]
         public async Task RootWildcardNodataIncludesTheCoveringProof()
         {
             try

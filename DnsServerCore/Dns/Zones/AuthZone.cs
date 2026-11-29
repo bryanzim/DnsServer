@@ -30,6 +30,7 @@ namespace DnsServerCore.Dns.Zones
         #region variables
 
         bool _disabled;
+        readonly object _writeLock = new object();
 
         #endregion
 
@@ -152,46 +153,50 @@ namespace DnsServerCore.Dns.Zones
 
         internal bool TrySetRecords(DnsResourceRecordType type, IReadOnlyList<DnsResourceRecord> records, out IReadOnlyList<DnsResourceRecord> deletedRecords)
         {
-            switch (type)
+            //CNAME exclusivity check + mutate must be atomic (RFC 1034)
+            lock (_writeLock)
             {
-                case DnsResourceRecordType.CNAME:
-                    foreach (DnsResourceRecordType existingType in _entries.Keys)
-                    {
-                        switch (existingType)
+                switch (type)
+                {
+                    case DnsResourceRecordType.CNAME:
+                        foreach (DnsResourceRecordType existingType in _entries.Keys)
                         {
-                            case DnsResourceRecordType.CNAME:
-                            case DnsResourceRecordType.RRSIG:
-                            case DnsResourceRecordType.NSEC:
-                                break;
+                            switch (existingType)
+                            {
+                                case DnsResourceRecordType.CNAME:
+                                case DnsResourceRecordType.RRSIG:
+                                case DnsResourceRecordType.NSEC:
+                                    break;
 
-                            default:
-                                throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+                                default:
+                                    throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+                            }
                         }
-                    }
 
-                    break;
+                        break;
 
-                case DnsResourceRecordType.NSEC:
-                case DnsResourceRecordType.RRSIG:
-                    break; //ignore
+                    case DnsResourceRecordType.NSEC:
+                    case DnsResourceRecordType.RRSIG:
+                        break; //ignore
 
-                default:
-                    if (_entries.ContainsKey(DnsResourceRecordType.CNAME))
-                        throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
+                    default:
+                        if (_entries.ContainsKey(DnsResourceRecordType.CNAME))
+                            throw new InvalidOperationException("Cannot add record: a CNAME record cannot exists with other record types for the same name.");
 
-                    RejectDnameBesideNameServer(type);
-                    break;
-            }
+                        RejectDnameBesideNameServer(type);
+                        break;
+                }
 
-            if (_entries.TryGetValue(type, out IReadOnlyList<DnsResourceRecord> existingRecords))
-            {
-                deletedRecords = existingRecords;
-                return _entries.TryUpdate(type, records, existingRecords);
-            }
-            else
-            {
-                deletedRecords = Array.Empty<DnsResourceRecord>();
-                return _entries.TryAdd(type, records);
+                if (_entries.TryGetValue(type, out IReadOnlyList<DnsResourceRecord> existingRecords))
+                {
+                    deletedRecords = existingRecords;
+                    return _entries.TryUpdate(type, records, existingRecords);
+                }
+                else
+                {
+                    deletedRecords = Array.Empty<DnsResourceRecord>();
+                    return _entries.TryAdd(type, records);
+                }
             }
         }
 
@@ -438,7 +443,7 @@ namespace DnsServerCore.Dns.Zones
             foreach (string subDomain in subDomains)
             {
                 IReadOnlyList<DnsResourceRecord> ptrRecords = dnsServer.AuthZoneManager.GetRecords(_name, subDomain + ".zones." + _name, DnsResourceRecordType.PTR);
-                if (ptrRecords.Count > 0)
+                if (ptrRecords.Count == 1)
                     yield return new KeyValuePair<string, string>((ptrRecords[0].RDATA as DnsPTRRecordData).Domain, ptrRecords[0].Name);
             }
         }
@@ -624,7 +629,7 @@ namespace DnsServerCore.Dns.Zones
 
         internal virtual IReadOnlyList<DnsResourceRecord> SignRRSet(IReadOnlyList<DnsResourceRecord> records)
         {
-            throw new NotImplementedException();
+            throw new DnsServerException("DNSSEC signing is only supported for primary zone records.");
         }
 
         internal IReadOnlyList<DnsResourceRecord> GetUpdatedNSecRRSet(string nextDomainName, uint ttl)
@@ -710,7 +715,8 @@ namespace DnsServerCore.Dns.Zones
 
             types.Sort();
 
-            DnsNSEC3RecordData newNSec3Record = new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, DnssecNSEC3Flags.None, iterations, salt, Array.Empty<byte>(), types);
+            //placeholder next hash (replaced when the NSEC3 chain is linked); must be 1-255 octets
+            DnsNSEC3RecordData newNSec3Record = new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, DnssecNSEC3Flags.None, iterations, salt, [0], types);
             return new DnsResourceRecord(newNSec3Record.ComputeHashedOwnerName(_name) + (zoneName.Length > 0 ? "." + zoneName : ""), DnsResourceRecordType.NSEC3, DnsClass.IN, ttl, newNSec3Record);
         }
 
@@ -1092,33 +1098,35 @@ namespace DnsServerCore.Dns.Zones
                     break;
 
                 case DnsResourceRecordType.ANY:
-                    List<DnsResourceRecord> records = new List<DnsResourceRecord>(_entries.Count * 2);
-
-                    foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in _entries)
                     {
-                        switch (entry.Key)
+                        //RFC 8482: return a minimal answer instead of every RRset at the owner name
+                        foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in _entries)
                         {
-                            case DnsResourceRecordType.FWD:
-                            case DnsResourceRecordType.APP:
-                                //skip records
+                            switch (entry.Key)
+                            {
+                                case DnsResourceRecordType.FWD:
+                                case DnsResourceRecordType.APP:
+                                case DnsResourceRecordType.RRSIG:
+                                case DnsResourceRecordType.NSEC:
+                                case DnsResourceRecordType.NSEC3:
+                                    continue;
+                            }
+
+                            IReadOnlyList<DnsResourceRecord> filteredRecords = FilterDisabledRecords(entry.Key, entry.Value);
+                            if (filteredRecords.Count == 0)
                                 continue;
 
-                            case DnsResourceRecordType.RRSIG:
-                            case DnsResourceRecordType.NSEC:
-                            case DnsResourceRecordType.NSEC3:
-                                if (!dnssecOk)
-                                    continue;
+                            if (dnssecOk)
+                            {
+                                //under DO, return one real RRset with its RRSIG instead of an unsigned synthetic HINFO
+                                return AppendRRSigTo(filteredRecords);
+                            }
 
-                                records.AddRange(entry.Value);
-                                break;
-
-                            default:
-                                records.AddRange(entry.Value);
-                                break;
+                            return [new DnsResourceRecord(_name, DnsResourceRecordType.HINFO, DnsClass.IN, 3600, new DnsHINFORecordData("RFC8482", ""))];
                         }
-                    }
 
-                    return FilterDisabledRecords(type, records);
+                        return Array.Empty<DnsResourceRecord>();
+                    }
 
                 default:
                     {

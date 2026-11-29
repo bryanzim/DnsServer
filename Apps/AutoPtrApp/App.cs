@@ -18,6 +18,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 using DnsServerCore.ApplicationCommon;
+using System;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -48,6 +50,68 @@ namespace AutoPtr
 
         #endregion
 
+        #region private
+
+        static async Task<DnsDatagram> NodataAsync(IDnsServer dnsServer, DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, string zoneName)
+        {
+            DnsDatagram soaResponse = await dnsServer.DirectQueryAsync(new DnsQuestionRecord(zoneName, DnsResourceRecordType.SOA, DnsClass.IN));
+
+            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, NegativeCache.WithNegativeCacheTtl(soaResponse.Answer));
+        }
+
+        //RFC 8020: empty non-terminals under a reverse APP record must not be NXDOMAIN
+        internal static bool IsUnderAppRecord(string qname, string appRecordName)
+        {
+            return qname.Equals(appRecordName, StringComparison.OrdinalIgnoreCase)
+                || qname.EndsWith("." + appRecordName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsReverseAppRecord(string appRecordName)
+        {
+            return appRecordName.Equals("in-addr.arpa", StringComparison.OrdinalIgnoreCase)
+                || appRecordName.EndsWith(".in-addr.arpa", StringComparison.OrdinalIgnoreCase)
+                || appRecordName.Equals("ip6.arpa", StringComparison.OrdinalIgnoreCase)
+                || appRecordName.EndsWith(".ip6.arpa", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsValidReversePrefix(string qname, string appRecordName)
+        {
+            if (!IsReverseAppRecord(appRecordName) || !IsUnderAppRecord(qname, appRecordName))
+                return false;
+
+            if (qname.Length == appRecordName.Length)
+                return true;
+
+            string relative = qname.Substring(0, qname.Length - appRecordName.Length - 1);
+            bool ipv6 = appRecordName.Equals("ip6.arpa", StringComparison.OrdinalIgnoreCase)
+                || appRecordName.EndsWith(".ip6.arpa", StringComparison.OrdinalIgnoreCase);
+
+            string[] labels = relative.Split('.');
+            if (labels.Length == 0)
+                return false;
+
+            if (ipv6)
+            {
+                foreach (string label in labels)
+                {
+                    if ((label.Length != 1) || !byte.TryParse(label, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _))
+                        return false;
+                }
+
+                return true;
+            }
+
+            foreach (string label in labels)
+            {
+                if ((label.Length == 0) || (label.Length > 3) || ((label.Length > 1) && (label[0] == '0')) || !byte.TryParse(label, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+                    return false;
+            }
+
+            return true;
+        }
+
+        #endregion
+
         #region public
 
         public Task InitializeAsync(IDnsServer dnsServer, string config)
@@ -62,19 +126,27 @@ namespace AutoPtr
             DnsQuestionRecord question = request.Question[0];
             string qname = question.Name;
 
-            if (qname.Length == appRecordName.Length)
+            if (!IsUnderAppRecord(qname, appRecordName))
                 return null;
 
-            if (question.Type != DnsResourceRecordType.PTR)
-            {
-                //NODATA reponse
-                DnsDatagram soaResponse = await _dnsServer.DirectQueryAsync(new DnsQuestionRecord(zoneName, DnsResourceRecordType.SOA, DnsClass.IN));
+            bool isCompleteAddress = IPAddressExtensions.TryParseReverseDomain(qname.ToLowerInvariant(), out IPAddress address);
 
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, null, NegativeCache.WithNegativeCacheTtl(soaResponse.Answer));
+            if (!isCompleteAddress)
+            {
+                if (IsValidReversePrefix(qname, appRecordName))
+                    return await NodataAsync(_dnsServer, request, remoteEP, protocol, isRecursionAllowed, zoneName);
+
+                if (IsReverseAppRecord(appRecordName))
+                    return null; //invalid label under the reverse tree → NXDOMAIN for every type (RFC 8020)
+
+                if (question.Type != DnsResourceRecordType.PTR)
+                    return await NodataAsync(_dnsServer, request, remoteEP, protocol, isRecursionAllowed, zoneName);
+
+                return null;
             }
 
-            if (!IPAddressExtensions.TryParseReverseDomain(qname.ToLowerInvariant(), out IPAddress address))
-                return null;
+            if (question.Type != DnsResourceRecordType.PTR)
+                return await NodataAsync(_dnsServer, request, remoteEP, protocol, isRecursionAllowed, zoneName);
 
             string domain = null;
 
@@ -132,7 +204,7 @@ namespace AutoPtr
 
             DnsResourceRecord[] answer = new DnsResourceRecord[] { new DnsResourceRecord(qname, DnsResourceRecordType.PTR, DnsClass.IN, appRecordTtl, new DnsPTRRecordData(domain)) };
 
-            return new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, answer);
+            return new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer);
         }
 
         #endregion

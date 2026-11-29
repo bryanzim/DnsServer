@@ -1,4 +1,4 @@
-﻿/*
+/*
 Technitium DNS Server
 Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
@@ -186,6 +186,8 @@ namespace DnsServerCore.Dns
         int _qpmLimitSampleMinutes = 5;
         int _qpmLimitUdpTruncationPercentage = 50; //percentage of requests that are responded with TC when QPM limit exceeds for UDP (Slip)
         IReadOnlyCollection<NetworkAddress> _qpmLimitBypassList;
+
+        readonly byte[] _dnsCookieSecret = RandomNumberGenerator.GetBytes(16);
 
         int _clientTimeout = 2000;
         int _tcpSendTimeout = 10000;
@@ -2035,12 +2037,21 @@ namespace DnsServerCore.Dns
 
             try
             {
+                //QPM truncation must not answer QR=1 either — that path never reaches ProcessRequestAsync
+                if (request.IsResponse)
+                {
+                    _statsManager.QueueUpdate(null, remoteEP, protocol, null, false);
+                    return;
+                }
+
                 bool recursionAllowed = IsRecursionAllowed(remoteEP.Address, forwardedClient);
                 DnsDatagram response;
 
                 if (sendTruncationResponse)
                 {
-                    response = new DnsDatagram(request.Identifier, true, request.OPCODE, false, true, request.RecursionDesired, recursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                    //RFC 7873 / RFC 8945: QPM UDP slip (TC) echoes COOKIE and keeps TSIG when signed
+                    response = CreateQpmTruncationResponse(request, remoteEP, recursionAllowed);
+                    response = TrySignUdpResponse(request, response);
                 }
                 else
                 {
@@ -2066,26 +2077,18 @@ namespace DnsServerCore.Dns
 
                 if ((response.NextDatagram is not null) && response.IsZoneTransfer)
                 {
-                    //a split zone transfer is more than one message; the first chunk can still compress into this buffer
-                    DnsDatagram truncatedResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
-
-                    if (response.IsSigned)
+                    if ((response.Question.Count > 0) && (response.Question[0].Type == DnsResourceRecordType.IXFR))
                     {
-                        try
-                        {
-                            truncatedResponse = truncatedResponse.SignResponse(request, _tsigKeys);
-                        }
-                        catch (NotSupportedException)
-                        {
-                            //the signed truncation does not fit; send it unsigned
-                        }
-                        catch (InvalidOperationException)
-                        {
-                            //the signed truncation does not fit; send it unsigned
-                        }
+                        //RFC 1995: multi-message IXFR over UDP → single SOA of the current version
+                        response = CreateIxfrUdpOverflowResponse(request, response, _udpPayloadSize);
+                        response = TrySignUdpResponse(request, response);
                     }
-
-                    response = truncatedResponse;
+                    else
+                    {
+                        //a split zone transfer is more than one message; the first chunk can still compress into this buffer
+                        DnsDatagram truncatedResponse = CreateUdpTruncatedResponse(request, response);
+                        response = TrySignUdpResponse(request, truncatedResponse);
+                    }
                 }
 
                 using (MemoryStream sendBufferStream = new MemoryStream(sendBuffer, 0, sendBufferSize))
@@ -2096,26 +2099,17 @@ namespace DnsServerCore.Dns
                     }
                     catch (NotSupportedException)
                     {
-                        if (response.IsSigned)
+                        if ((response.Question.Count > 0) && (response.Question[0].Type == DnsResourceRecordType.IXFR))
+                        {
+                            //RFC 1995 §2/§7 + RFC 8945: single current SOA, still signed when the request was
+                            response = CreateIxfrUdpOverflowResponse(request, response, _udpPayloadSize);
+                            response = TrySignUdpResponse(request, response);
+                        }
+                        else if (request.IsSigned)
                         {
                             //rfc8945 section 5.3: sign the truncated message; omit the TSIG when it does not fit
-                            DnsDatagram truncatedResponse = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
-
-                            try
-                            {
-                                DnsDatagram signedTruncatedResponse = truncatedResponse.SignResponse(request, _tsigKeys);
-                                sendBufferStream.Position = 0;
-                                signedTruncatedResponse.WriteTo(sendBufferStream);
-                                response = signedTruncatedResponse;
-                            }
-                            catch (NotSupportedException)
-                            {
-                                response = truncatedResponse;
-                            }
-                            catch (InvalidOperationException)
-                            {
-                                response = truncatedResponse;
-                            }
+                            DnsDatagram truncatedResponse = CreateUdpTruncatedResponse(request, response);
+                            response = TrySignUdpResponse(request, truncatedResponse);
                         }
                         else
                         {
@@ -2133,21 +2127,17 @@ namespace DnsServerCore.Dns
                                     try
                                     {
                                         response.WriteTo(sendBufferStream);
+                                        break;
                                     }
                                     catch (NotSupportedException)
                                     {
                                         //send TC since response is still big even after removing glue records
-                                        response = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
+                                        response = CreateUdpTruncatedResponse(request, response);
                                     }
                                     break;
 
-                                case DnsResourceRecordType.IXFR:
-                                    //a single SOA means the zone is already current, so set TC and send no answer; the client retries the difference over TCP
-                                    response = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
-                                    break;
-
                                 default:
-                                    response = new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize) { Tag = DnsServerResponseType.Authoritative };
+                                    response = CreateUdpTruncatedResponse(request, response);
                                     break;
                             }
                         }
@@ -2179,6 +2169,277 @@ namespace DnsServerCore.Dns
             {
                 if (sendBuffer is not null)
                     ArrayPool<byte>.Shared.Return(sendBuffer);
+            }
+        }
+
+
+        //preserve DO and EDNS options (COOKIE/EDE/ECS) on truncated OPT (RFC 3225 / 7873)
+        internal DnsDatagram CreateUdpTruncatedResponse(DnsDatagram request, DnsDatagram response)
+        {
+            IReadOnlyList<EDnsOption> options = (response.EDNS is null) || (response.EDNS.Options.Count == 0) ? null : response.EDNS.Options;
+            //RFC 4035 §3.2.3: AD requires authentic Answer/Authority RRsets; a TC-only reply has neither
+            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, false, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
+        }
+
+        //RFC 9250 §4.2.1: DoQ clients must set the DNS Message ID to 0
+        internal static bool IsValidDoqMessageId(DnsDatagram request)
+        {
+            return request.Identifier == 0;
+        }
+
+        //RFC 9250 §4.3.3 / §5.5.2: edns-tcp-keepalive on DoQ is a fatal protocol error
+        internal static bool ContainsDoqForbiddenEdnsTcpKeepalive(DnsDatagram request)
+        {
+            if (request.EDNS?.Options is null)
+                return false;
+
+            foreach (EDnsOption option in request.EDNS.Options)
+            {
+                if (option.Code == EDnsOptionCode.EDNS_TCP_KEEPALIVE)
+                    return true;
+            }
+
+            return false;
+        }
+
+        //RFC 8484 / HTTP content negotiation: treat common Accept forms as DoH-capable
+        internal static bool AcceptsDnsMessageMediaType(string accept)
+        {
+            if (string.IsNullOrEmpty(accept))
+                return true;
+
+            foreach (string mediaType in accept.Split(','))
+            {
+                string type = mediaType.Trim();
+                int semicolon = type.IndexOf(';');
+                if (semicolon >= 0)
+                    type = type.Substring(0, semicolon).Trim();
+
+                if (type.Equals("application/dns-message", StringComparison.OrdinalIgnoreCase)
+                    || type.Equals("*/*", StringComparison.OrdinalIgnoreCase)
+                    || type.Equals("application/*", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        //RFC 8484: Content-Type is application/dns-message; HTTP parameters must not change the type
+        internal static bool IsDnsMessageContentType(string contentType)
+        {
+            if (string.IsNullOrEmpty(contentType))
+                return false;
+
+            string type = contentType.Trim();
+            int semicolon = type.IndexOf(';');
+            if (semicolon >= 0)
+                type = type.Substring(0, semicolon).Trim();
+
+            return type.Equals("application/dns-message", StringComparison.OrdinalIgnoreCase);
+        }
+
+        //RFC 8467 recommends 468-octet response padding blocks on encrypted transports
+        internal const int EdnsResponsePaddingBlockSize = 468;
+
+        internal static bool IsEncryptedDnsTransport(DnsTransportProtocol protocol)
+        {
+            switch (protocol)
+            {
+                case DnsTransportProtocol.Tls:
+                case DnsTransportProtocol.Https:
+                case DnsTransportProtocol.HttpsJson:
+                case DnsTransportProtocol.Quic:
+                    return true;
+
+                default:
+                    return false;
+            }
+        }
+
+        internal static bool RequestHasPaddingOption(DnsDatagram request)
+        {
+            if (request.EDNS?.Options is null)
+                return false;
+
+            foreach (EDnsOption option in request.EDNS.Options)
+            {
+                if (option.Code == EDnsOptionCode.PADDING)
+                    return true;
+            }
+
+            return false;
+        }
+
+        //messageSize is the on-the-wire size before the Padding option is added;
+        //reservedTrailerBytes covers bytes appended after OPT (e.g. TSIG) so the final message aligns
+        internal static int GetEdnsPaddingLength(int messageSize, int blockSize = EdnsResponsePaddingBlockSize, int reservedTrailerBytes = 0)
+        {
+            if (blockSize <= 4)
+                throw new ArgumentOutOfRangeException(nameof(blockSize));
+
+            if (reservedTrailerBytes < 0)
+                throw new ArgumentOutOfRangeException(nameof(reservedTrailerBytes));
+
+            const int optionHeader = 4;
+            int remainder = (messageSize + optionHeader + reservedTrailerBytes) % blockSize;
+            if (remainder == 0)
+                return 0;
+
+            return blockSize - remainder;
+        }
+
+        //RFC 8945: TSIG is last in Additional; measure the on-wire trailer so padding-then-sign still aligns (RFC 7830).
+        //Only the first datagram is written/padded; avoid SignResponse walking a full XFR _nextDatagram chain.
+        internal static DnsDatagram FirstMessageOnly(DnsDatagram response)
+        {
+            if (response.NextDatagram is null)
+                return response;
+
+            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, response.Answer, response.Authority, response.Additional) { Tag = response.Tag };
+        }
+
+        internal static int MeasureTsigResponseTrailerLength(DnsDatagram unsignedResponse, DnsDatagram signedRequest, IReadOnlyDictionary<string, TsigKey> tsigKeys)
+        {
+            DnsDatagram firstMessage = FirstMessageOnly(unsignedResponse);
+
+            int unsignedSize;
+            using (MemoryStream stream = new MemoryStream())
+            {
+                firstMessage.WriteTo(stream);
+                unsignedSize = (int)stream.Length;
+            }
+
+            DnsDatagram signedProbe = firstMessage.SignResponse(signedRequest, tsigKeys);
+            int signedSize;
+            using (MemoryStream stream = new MemoryStream())
+            {
+                signedProbe.WriteTo(stream);
+                signedSize = (int)stream.Length;
+            }
+
+            return Math.Max(0, signedSize - unsignedSize);
+        }
+
+        internal static DnsDatagram EnsureEdnsResponsePadding(DnsDatagram response, int blockSize = EdnsResponsePaddingBlockSize, int reservedTrailerBytes = 0)
+        {
+            if (response.EDNS is null)
+                return response;
+
+            int size;
+            using (MemoryStream stream = new MemoryStream())
+            {
+                response.WriteTo(stream);
+                size = (int)stream.Length;
+            }
+
+            int padLength = GetEdnsPaddingLength(size, blockSize, reservedTrailerBytes);
+            List<EDnsOption> options = new List<EDnsOption>();
+
+            if (response.EDNS.Options is not null)
+            {
+                foreach (EDnsOption option in response.EDNS.Options)
+                {
+                    if (option.Code == EDnsOptionCode.PADDING)
+                        continue;
+
+                    options.Add(option);
+                }
+            }
+
+            options.Add(new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[padLength])));
+            return response.CloneWithEDnsOptions(options);
+        }
+
+        internal static DnsDatagram MaybeApplyEdnsResponsePadding(DnsDatagram request, DnsDatagram response, DnsTransportProtocol protocol, int reservedTrailerBytes = 0)
+        {
+            if ((response is null) || !RequestHasPaddingOption(request) || !IsEncryptedDnsTransport(protocol))
+                return response;
+
+            return EnsureEdnsResponsePadding(response, EdnsResponsePaddingBlockSize, reservedTrailerBytes);
+        }
+
+        //RFC 7873 §5.2.3 / §5.3: early error replies must still echo COOKIE when the query carried a Client Cookie
+        IReadOnlyList<EDnsOption> AppendResponseCookieOption(DnsDatagram request, IPEndPoint remoteEP, IReadOnlyList<EDnsOption> options = null)
+        {
+            if (request.EDNS is null)
+                return options;
+
+            switch (DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption))
+            {
+                case DnsCookies.CookieCheck.ClientOnly:
+                case DnsCookies.CookieCheck.Valid:
+                case DnsCookies.CookieCheck.BadCookie:
+                    if ((cookieOption is not null) && ((options is null) || !ContainsOption(options, EDnsOptionCode.COOKIE)))
+                    {
+                        List<EDnsOption> list = options is null ? new List<EDnsOption>(1) : new List<EDnsOption>(options);
+                        list.Add(DnsCookies.ToOption(cookieOption));
+                        return list;
+                    }
+                    break;
+            }
+
+            return options;
+        }
+
+        //RFC 7873: QPM UDP slip (TC=1) still echoes COOKIE / DO for EDNS clients
+        internal DnsDatagram CreateQpmTruncationResponse(DnsDatagram request, IPEndPoint remoteEP, bool isRecursionAllowed)
+        {
+            IReadOnlyList<EDnsOption> options = AppendResponseCookieOption(request, remoteEP);
+            return new DnsDatagram(request.Identifier, true, request.OPCODE, false, true, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
+        }
+
+        DnsDatagram CreateEarlyExitResponse(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, DnsOpcode opcode, DnsResponseCode rcode, IReadOnlyList<EDnsOption> seedOptions = null)
+        {
+            ushort udpPayloadSize = request.EDNS is null ? ushort.MinValue : _udpPayloadSize;
+            IReadOnlyList<EDnsOption> options = AppendResponseCookieOption(request, remoteEP, seedOptions);
+
+            return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, opcode, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, rcode, request.Question, null, null, null, udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative }, protocol);
+        }
+
+        //RFC 1995: when a UDP IXFR reply does not fit, return a single SOA of the current version
+        //RFC 7873 / 7314: keep COOKIE / EXPIRE (and other) options from the oversized reply, like CreateUdpTruncatedResponse
+        internal static DnsDatagram CreateIxfrUdpOverflowResponse(DnsDatagram request, DnsDatagram oversizedResponse, ushort udpPayloadSize)
+        {
+            DnsResourceRecord currentSoa = null;
+
+            if (oversizedResponse?.Answer is not null)
+            {
+                foreach (DnsResourceRecord record in oversizedResponse.Answer)
+                {
+                    if (record.Type == DnsResourceRecordType.SOA)
+                    {
+                        currentSoa = record;
+                        break;
+                    }
+                }
+            }
+
+            IReadOnlyList<DnsResourceRecord> answer = currentSoa is null ? null : [currentSoa];
+            ushort payload = request.EDNS is null ? ushort.MinValue : udpPayloadSize;
+            IReadOnlyList<EDnsOption> options = (oversizedResponse.EDNS is null) || (oversizedResponse.EDNS.Options.Count == 0) ? null : oversizedResponse.EDNS.Options;
+
+            return new DnsDatagram(request.Identifier, true, request.OPCODE, oversizedResponse.AuthoritativeAnswer, false, request.RecursionDesired, oversizedResponse.RecursionAvailable, oversizedResponse.AuthenticData, request.CheckingDisabled, oversizedResponse.RCODE, request.Question, answer, null, null, payload, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
+        }
+
+        //RFC 8945: keep TSIG on truncated/overflow UDP replies when the request was signed
+        internal DnsDatagram TrySignUdpResponse(DnsDatagram request, DnsDatagram response)
+        {
+            if (!request.IsSigned)
+                return response;
+
+            try
+            {
+                return response.SignResponse(request, _tsigKeys);
+            }
+            catch (NotSupportedException)
+            {
+                return response; //omit TSIG when it does not fit
+            }
+            catch (InvalidOperationException)
+            {
+                return response;
             }
         }
 
@@ -2543,6 +2804,13 @@ namespace DnsServerCore.Dns
                     cancellationTokenSource.Cancel(); //cancel delay task
 
                     request = await task;
+                    if (!IsValidDoqMessageId(request) || ContainsDoqForbiddenEdnsTcpKeepalive(request))
+                    {
+                        //RFC 9250 §4.2.1 / §4.3.3 / §5.5.2: non-zero Message ID or edns-tcp-keepalive is a protocol error
+                        quicStream.Abort(QuicAbortDirection.Both, (long)DnsOverQuicErrorCodes.DOQ_PROTOCOL_ERROR);
+                        return;
+                    }
+
                     request.SetMetadata(dnsEP);
                 }
 
@@ -2685,7 +2953,7 @@ namespace DnsServerCore.Dns
             return headerAddress;
         }
 
-        private async Task ProcessDoHRequestAsync(HttpContext context, CancellationToken cancellationToken)
+        internal async Task ProcessDoHRequestAsync(HttpContext context, CancellationToken cancellationToken)
         {
             IPEndPoint remoteEP = null;
             {
@@ -2753,35 +3021,15 @@ namespace DnsServerCore.Dns
                 switch (request.Method)
                 {
                     case "GET":
-                        if (_enableDnsOverHttpHelpRedirect)
+                        string dnsRequestBase64Url = request.Query["dns"];
+
+                        //RFC 8484 §4.1: a valid dns= query must not be redirected away for Accept quirks
+                        if (_enableDnsOverHttpHelpRedirect && string.IsNullOrEmpty(dnsRequestBase64Url) && !AcceptsDnsMessageMediaType(request.Headers.Accept))
                         {
-                            bool acceptsDoH = false;
-
-                            string requestAccept = request.Headers.Accept;
-                            if (string.IsNullOrEmpty(requestAccept))
-                            {
-                                acceptsDoH = true;
-                            }
-                            else
-                            {
-                                foreach (string mediaType in requestAccept.Split(','))
-                                {
-                                    if (mediaType.Equals("application/dns-message", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        acceptsDoH = true;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (!acceptsDoH)
-                            {
-                                response.Redirect((request.IsHttps ? "https://" : "http://") + request.Headers.Host);
-                                return;
-                            }
+                            response.Redirect((request.IsHttps ? "https://" : "http://") + request.Headers.Host);
+                            return;
                         }
 
-                        string dnsRequestBase64Url = request.Query["dns"];
                         if (string.IsNullOrEmpty(dnsRequestBase64Url))
                         {
                             response.StatusCode = 400;
@@ -2814,13 +3062,20 @@ namespace DnsServerCore.Dns
                         using (MemoryStream mS = new MemoryStream(dnsRequestData))
                         {
                             dnsRequest = DnsDatagram.ReadFrom(mS);
+                            if (dnsRequest.ParsingException is not null)
+                            {
+                                response.StatusCode = 400;
+                                await response.WriteAsync("Bad Request", cancellationToken);
+                                return;
+                            }
+
                             dnsRequest.SetMetadata(new NameServerAddress(new Uri(context.Request.GetDisplayUrl()), context.GetLocalIpAddress()));
                         }
 
                         break;
 
                     case "POST":
-                        if (!string.Equals(request.Headers.ContentType, "application/dns-message", StringComparison.OrdinalIgnoreCase))
+                        if (!IsDnsMessageContentType(request.Headers.ContentType))
                         {
                             response.StatusCode = 415;
                             await response.WriteAsync("Unsupported Media Type", cancellationToken);
@@ -2844,6 +3099,13 @@ namespace DnsServerCore.Dns
 
                             mS.Position = 0;
                             dnsRequest = DnsDatagram.ReadFrom(mS);
+                            if (dnsRequest.ParsingException is not null)
+                            {
+                                response.StatusCode = 400;
+                                await response.WriteAsync("Bad Request", cancellationToken);
+                                return;
+                            }
+
                             dnsRequest.SetMetadata(new NameServerAddress(new Uri(context.Request.GetDisplayUrl()), context.GetLocalIpAddress()));
                         }
 
@@ -2892,6 +3154,12 @@ namespace DnsServerCore.Dns
                 _queryLog?.Write(LoggedEndPoint(remoteEP, forwardedClient), DnsTransportProtocol.Https, dnsRequest, dnsResponse);
                 _statsManager.QueueUpdate(dnsRequest, remoteEP, DnsTransportProtocol.Https, dnsResponse, false);
             }
+            catch (EndOfStreamException)
+            {
+                //RFC 8484 §4.2.1: truncated wire messages are malformed requests
+                if (context.Response.HasStarted == false)
+                    context.Response.StatusCode = 400;
+            }
             catch (IOException)
             {
                 //ignore IO exceptions
@@ -2900,6 +3168,10 @@ namespace DnsServerCore.Dns
             {
                 if (dnsRequest is not null)
                     _queryLog?.Write(LoggedEndPoint(remoteEP, forwardedClient), DnsTransportProtocol.Https, dnsRequest, null);
+
+                //RFC 8484 §4.2.1: malformed DNS messages are HTTP 400, not an empty 200
+                if (context.Response.HasStarted == false)
+                    context.Response.StatusCode = 400;
 
                 _log.Write(remoteEP, DnsTransportProtocol.Https, ex);
             }
@@ -2936,8 +3208,12 @@ namespace DnsServerCore.Dns
             return IsRecursionAllowedFor(connectionAddress, forwardedClient, IsRecursionAllowed);
         }
 
-        private async Task<DnsDatagram> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed)
+        internal async Task<DnsDatagram> ProcessRequestAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed)
         {
+            //drop QR=1 before any reply path (FORMERR/BADCOOKIE/BADVERS/REFUSED) to avoid response-to-response loops
+            if (request.IsResponse)
+                return null;
+
             foreach (IDnsRequestController requestController in _dnsApplicationManager.DnsRequestControllers)
             {
                 try
@@ -2949,7 +3225,7 @@ namespace DnsServerCore.Dns
                             return null; //drop request
 
                         case DnsRequestControllerAction.DropWithRefused:
-                            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative }; //drop request with refused
+                            return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, DnsOpcode.StandardQuery, DnsResponseCode.Refused); //drop request with refused
                     }
                 }
                 catch (Exception ex)
@@ -2965,14 +3241,35 @@ namespace DnsServerCore.Dns
                     _log.Write(remoteEP, protocol, request.ParsingException);
 
                 //format error response
-                return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.FormatError);
             }
 
             //check for invalid domain name
             foreach (DnsQuestionRecord question in request.Question)
             {
                 if (!DnsClient.IsDomainNameValid(question.Name))
-                    return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                    return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.FormatError);
+            }
+
+            if (request.EDNS is not null)
+            {
+                if (request.EDNS.Version != 0)
+                    return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.BADVERS);
+
+                //COOKIE checks apply with or without TSIG (RFC 7873)
+                switch (DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption))
+                {
+                    case DnsCookies.CookieCheck.Malformed:
+                        return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.FormatError);
+
+                    case DnsCookies.CookieCheck.BadCookie:
+                        //RFC 7873 §5.2.3: over TCP/DoT/DoH, process the query and return a fresh cookie
+                        //UdpProxy is still UDP on the wire from the client's perspective
+                        if ((protocol == DnsTransportProtocol.Udp) || (protocol == DnsTransportProtocol.UdpProxy))
+                            return CreateEarlyExitResponse(request, remoteEP, protocol, isRecursionAllowed, request.OPCODE, DnsResponseCode.BADCOOKIE, [DnsCookies.ToOption(cookieOption)]);
+
+                        break;
+                }
             }
 
             if (request.IsSigned)
@@ -2982,6 +3279,7 @@ namespace DnsServerCore.Dns
                     _log.Write(remoteEP, protocol, "DNS Server received a request that failed TSIG signature verification (RCODE: " + errorResponse.RCODE + "; TSIG Error: " + errorResponse.TsigError + ")");
 
                     errorResponse.Tag = DnsServerResponseType.Authoritative;
+                    //already TSIG-signed error: cannot alter OPT without invalidating the MAC
                     return errorResponse;
                 }
 
@@ -2993,20 +3291,21 @@ namespace DnsServerCore.Dns
                 if (unsignedResponse is null)
                     return null;
 
-                return unsignedResponse.SignResponse(request, _tsigKeys);
-            }
+                //pad before TSIG so the MAC covers the final OPT; reserve the on-wire TSIG trailer for 468-byte alignment
+                int tsigTrailer = 0;
+                if (RequestHasPaddingOption(request) && IsEncryptedDnsTransport(protocol))
+                    tsigTrailer = MeasureTsigResponseTrailerLength(unsignedResponse, request, _tsigKeys);
 
-            if (request.EDNS is not null)
-            {
-                if (request.EDNS.Version != 0)
-                    return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.BADVERS, request.Question, null, null, null, _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                unsignedResponse = MaybeApplyEdnsResponsePadding(request, unsignedResponse, protocol, tsigTrailer);
+                return unsignedResponse.SignResponse(request, _tsigKeys);
             }
 
             DnsDatagram response = await ProcessQueryAsync(request, remoteEP, protocol, isRecursionAllowed, false, _clientTimeout, null);
             if (response is null)
                 return null;
 
-            return await PostProcessQueryAsync(request, remoteEP, protocol, response);
+            response = await PostProcessQueryAsync(request, remoteEP, protocol, response);
+            return MaybeApplyEdnsResponsePadding(request, response, protocol);
         }
 
         private async Task<DnsDatagram> PostProcessQueryAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, DnsDatagram response)
@@ -3036,29 +3335,69 @@ namespace DnsServerCore.Dns
                 return response;
             }
 
-            if (response.EDNS is not null)
-                return response;
+            //multi-message XFR: still attach COOKIE/DO on the first message (Clone preserves NextDatagram)
 
-            if (response.NextDatagram is not null)
-                return response; //zone transfer response
+            List<EDnsOption> options = new List<EDnsOption>();
 
-            IReadOnlyList<EDnsOption> options = null;
+            if (response.EDNS?.Options is not null)
+            {
+                foreach (EDnsOption option in response.EDNS.Options)
+                {
+                    if ((option.Code == EDnsOptionCode.COOKIE) || (option.Code == EDnsOptionCode.PADDING))
+                        continue;
+
+                    options.Add(option);
+                }
+            }
 
             EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption(true);
-            if (requestECS is not null)
-                options = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, 0, requestECS.Address);
+            if ((requestECS is not null) && !ContainsOption(options, EDnsOptionCode.EDNS_CLIENT_SUBNET))
+                options.AddRange(EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, 0, requestECS.Address));
 
-            if (response.Additional.Count == 0)
-                return response.Clone(null, null, [DnsDatagramEdns.GetOPTFor(_udpPayloadSize, response.RCODE, 0, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options)]);
+            DnsCookies.CookieCheck cookieCheck = DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption);
+            if ((cookieOption is not null) && ((cookieCheck == DnsCookies.CookieCheck.ClientOnly) || (cookieCheck == DnsCookies.CookieCheck.Valid) || (cookieCheck == DnsCookies.CookieCheck.BadCookie)))
+                options.Add(DnsCookies.ToOption(cookieOption));
 
-            DnsResourceRecord[] newAdditional = new DnsResourceRecord[response.Additional.Count + 1];
+            IReadOnlyList<EDnsOption> finalOptions = options.Count == 0 ? null : options;
+            ushort udpPayloadSize = response.EDNS is null ? _udpPayloadSize : response.EDNS.UdpPayloadSize;
+            //RFC 3225: echo DO from the query; do not inherit a cleared DO from unsigned/app replies
+            EDnsHeaderFlags ednsFlags = request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None;
 
-            for (int i = 0; i < response.Additional.Count; i++)
-                newAdditional[i] = response.Additional[i];
+            DnsDatagram ednsResponse;
 
-            newAdditional[response.Additional.Count] = DnsDatagramEdns.GetOPTFor(_udpPayloadSize, response.RCODE, 0, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options);
+            if (response.EDNS is not null)
+            {
+                ednsResponse = response.CloneWithEDnsOptions(udpPayloadSize, response.EDNS.ExtendedRCODE, response.EDNS.Version, ednsFlags, finalOptions);
+            }
+            else if (response.Additional.Count == 0)
+            {
+                ednsResponse = response.Clone(null, null, [DnsDatagramEdns.GetOPTFor(udpPayloadSize, response.RCODE, 0, ednsFlags, finalOptions)]);
+            }
+            else
+            {
+                DnsResourceRecord[] newAdditional = new DnsResourceRecord[response.Additional.Count + 1];
 
-            return response.Clone(null, null, newAdditional);
+                for (int i = 0; i < response.Additional.Count; i++)
+                    newAdditional[i] = response.Additional[i];
+
+                newAdditional[response.Additional.Count] = DnsDatagramEdns.GetOPTFor(udpPayloadSize, response.RCODE, 0, ednsFlags, finalOptions);
+
+                ednsResponse = response.Clone(null, null, newAdditional);
+            }
+
+            //padding is applied in ProcessRequestAsync after PostProcess (and before TSIG) so trailers stay aligned
+            return ednsResponse;
+        }
+
+        static bool ContainsOption(IReadOnlyList<EDnsOption> options, EDnsOptionCode code)
+        {
+            foreach (EDnsOption option in options)
+            {
+                if (option.Code == code)
+                    return true;
+            }
+
+            return false;
         }
 
         private async Task<DnsDatagram> ProcessQueryAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, bool skipDnsAppAuthoritativeRequestHandlers, int clientTimeout, string tsigAuthenticatedKeyName)
@@ -3070,10 +3409,20 @@ namespace DnsServerCore.Dns
             {
                 case DnsOpcode.StandardQuery:
                     if (request.Question.Count != 1)
-                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                    {
+                        //RFC 7873 §5.4: a query with QDCOUNT=0 and a client cookie gets NOERROR + server cookie
+                        if ((request.Question.Count == 0) && (request.EDNS is not null))
+                        {
+                            DnsCookies.CookieCheck cookieCheck = DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out _);
+                            if ((cookieCheck == DnsCookies.CookieCheck.ClientOnly) || (cookieCheck == DnsCookies.CookieCheck.Valid))
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                        }
+
+                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                    }
 
                     if (request.Question[0].Class != DnsClass.IN)
-                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
 
                     try
                     {
@@ -3083,7 +3432,7 @@ namespace DnsServerCore.Dns
                         {
                             case DnsResourceRecordType.AXFR:
                                 if (protocol == DnsTransportProtocol.Udp)
-                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
 
                                 return await ProcessZoneTransferQueryAsync(request, remoteEP, protocol, tsigAuthenticatedKeyName);
 
@@ -3094,37 +3443,29 @@ namespace DnsServerCore.Dns
                             case DnsResourceRecordType.APP:
                             case DnsResourceRecordType.CHILD_NS:
                             case DnsResourceRecordType.PARENT_NS:
-                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.NotSupported, null))]) { Tag = DnsServerResponseType.Authoritative };
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.NotSupported, null))]) { Tag = DnsServerResponseType.Authoritative };
 
                             case DnsResourceRecordType.OPT:
                             case DnsResourceRecordType.TSIG:
                             case DnsResourceRecordType.NXNAME:
-                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.InvalidQueryType, null))]) { Tag = DnsServerResponseType.Authoritative };
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.InvalidQueryType, null))]) { Tag = DnsServerResponseType.Authoritative };
                         }
 
                         //query authoritative zone
                         DnsDatagram response = await ProcessAuthoritativeQueryAsync(request, remoteEP, protocol, isRecursionAllowed, skipDnsAppAuthoritativeRequestHandlers);
                         if (response is not null)
-                        {
-                            if ((question.Type == DnsResourceRecordType.ANY) && (protocol == DnsTransportProtocol.Udp)) //force TCP for ANY request
-                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, true, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, response.RCODE, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
-
                             return response;
-                        }
 
                         if (!request.RecursionDesired || !isRecursionAllowed)
-                            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
 
                         //do recursive query
-                        if ((question.Type == DnsResourceRecordType.ANY) && (protocol == DnsTransportProtocol.Udp)) //force TCP for ANY request
-                            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, true, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
-
                         return await ProcessRecursiveQueryAsync(request, remoteEP, protocol, null, _dnssecValidation, skipDnsAppAuthoritativeRequestHandlers, clientTimeout);
                     }
                     catch (InvalidDomainNameException)
                     {
                         //format error response
-                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
                     }
                     catch (TimeoutException ex)
                     {
@@ -3146,10 +3487,19 @@ namespace DnsServerCore.Dns
                     return await ProcessNotifyQueryAsync(request, remoteEP, protocol);
 
                 case DnsOpcode.Update:
-                    return await ProcessUpdateQueryAsync(request, remoteEP, protocol, tsigAuthenticatedKeyName);
+                    try
+                    {
+                        return await ProcessUpdateQueryAsync(request, remoteEP, protocol, tsigAuthenticatedKeyName);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write(remoteEP, protocol, ex);
+
+                        return ServerFailure(request, false, ex, DnsServerResponseType.Authoritative);
+                    }
 
                 default:
-                    return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NotImplemented, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                    return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NotImplemented, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
             }
         }
 
@@ -3201,11 +3551,11 @@ namespace DnsServerCore.Dns
         private async Task<DnsDatagram> ProcessNotifyQueryAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol)
         {
             if ((request.Question.Count != 1) || (request.Question[0].Type != DnsResourceRecordType.SOA))
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
             AuthZoneInfo zoneInfo = _authZoneManager.GetAuthZoneInfo(request.Question[0].Name);
             if ((zoneInfo is null) || ((zoneInfo.Type != AuthZoneType.Secondary) && (zoneInfo.Type != AuthZoneType.SecondaryForwarder) && (zoneInfo.Type != AuthZoneType.SecondaryCatalog)) || zoneInfo.Disabled)
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
             async Task<bool> RemoteVerifiedAsync(IPAddress remoteAddress)
             {
@@ -3240,7 +3590,7 @@ namespace DnsServerCore.Dns
             {
                 _log.Write(remoteEP, protocol, "DNS Server refused a NOTIFY request since the request IP address was not recognized by the secondary zone: " + zoneInfo.DisplayName);
 
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
             }
 
             _log.Write(remoteEP, protocol, "DNS Server received a NOTIFY request for secondary zone: " + zoneInfo.DisplayName);
@@ -3252,25 +3602,26 @@ namespace DnsServerCore.Dns
                 if (!DnsSOARecordData.IsZoneUpdateAvailable((localSoaRecords[0].RDATA as DnsSOARecordData).Serial, (request.Answer[0].RDATA as DnsSOARecordData).Serial))
                 {
                     //no update was available
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question) { Tag = DnsServerResponseType.Authoritative };
                 }
             }
 
             zoneInfo.TriggerRefresh();
-            return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+            return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question) { Tag = DnsServerResponseType.Authoritative };
         }
 
         private async Task<DnsDatagram> ProcessUpdateQueryAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, string tsigAuthenticatedKeyName)
         {
             if ((request.Question.Count != 1) || (request.Question[0].Type != DnsResourceRecordType.SOA))
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
             if (request.Question[0].Class != DnsClass.IN)
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NotAuth, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NotAuth, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
-            AuthZoneInfo zoneInfo = _authZoneManager.FindAuthZoneInfo(request.Question[0].Name);
+            //RFC 2136 §3.1.1 / §3.2.1: ZNAME must be the zone apex, not a name inside the zone
+            AuthZoneInfo zoneInfo = _authZoneManager.GetAuthZoneInfo(request.Question[0].Name);
             if ((zoneInfo is null) || zoneInfo.Disabled)
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NotAuth, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NotAuth, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
             _log.Write(remoteEP, protocol, "DNS Server received a zone UPDATE request for zone: " + zoneInfo.DisplayName);
 
@@ -3367,8 +3718,12 @@ namespace DnsServerCore.Dns
                     {
                         //refuse before prerequisites so a denied client cannot learn which names exist
                         if (!await IsUpdatePermittedAsync())
-                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
+                        //serialize zone UPDATEs so atomic serial/NOTIFY depth cannot interleave
+                        await zoneInfo.ApexZone.EnterUpdateAsync();
+                        try
+                        {
                         //process prerequisite section
                         {
                             Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> temp = new Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>>();
@@ -3376,48 +3731,48 @@ namespace DnsServerCore.Dns
                             foreach (DnsResourceRecord prRecord in request.Answer)
                             {
                                 if (prRecord.TTL != 0)
-                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                 AuthZoneInfo prAuthZoneInfo = _authZoneManager.FindAuthZoneInfo(prRecord.Name);
                                 if ((prAuthZoneInfo is null) || !prAuthZoneInfo.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase))
-                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NotZone, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NotZone, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                 if (prRecord.Class == DnsClass.ANY)
                                 {
                                     if (prRecord.RDATA.RDLENGTH != 0)
-                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                     if (prRecord.Type == DnsResourceRecordType.ANY)
                                     {
                                         //check if name is in use
                                         if (!_authZoneManager.EnabledNameExists(zoneInfo.Name, prRecord.Name))
-                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NxDomain, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NxDomain, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                     }
                                     else
                                     {
                                         //check if RRSet exists (value independent)
                                         IReadOnlyList<DnsResourceRecord> rrset = _authZoneManager.GetEnabledRecords(zoneInfo.Name, prRecord.Name, prRecord.Type);
                                         if (rrset.Count == 0)
-                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                     }
                                 }
                                 else if (prRecord.Class == DnsClass.NONE)
                                 {
                                     if (prRecord.RDATA.RDLENGTH != 0)
-                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                     if (prRecord.Type == DnsResourceRecordType.ANY)
                                     {
                                         //check if name is not in use
                                         if (_authZoneManager.EnabledNameExists(zoneInfo.Name, prRecord.Name))
-                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXDomain, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.YXDomain, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                     }
                                     else
                                     {
                                         //check if RRSet does not exists
                                         IReadOnlyList<DnsResourceRecord> rrset = _authZoneManager.GetEnabledRecords(zoneInfo.Name, prRecord.Name, prRecord.Type);
                                         if (rrset.Count > 0)
-                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                     }
                                 }
                                 else if (prRecord.Class == request.Question[0].Class)
@@ -3443,7 +3798,7 @@ namespace DnsServerCore.Dns
                                 else
                                 {
                                     //FORMERR
-                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                 }
                             }
 
@@ -3459,7 +3814,7 @@ namespace DnsServerCore.Dns
                                     //compare RRSets
 
                                     if (prRRSet.Count != rrset.Count)
-                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                     foreach (DnsResourceRecord prRecord in prRRSet)
                                     {
@@ -3480,7 +3835,7 @@ namespace DnsServerCore.Dns
                                         }
 
                                         if (!found)
-                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                     }
                                 }
                             }
@@ -3493,12 +3848,12 @@ namespace DnsServerCore.Dns
                             {
                                 AuthZoneInfo prAuthZoneInfo = _authZoneManager.FindAuthZoneInfo(uRecord.Name);
                                 if ((prAuthZoneInfo is null) || !prAuthZoneInfo.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase))
-                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NotZone, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NotZone, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                 if (uRecord.Class == request.Question[0].Class)
                                 {
                                     if (uRecord.RDATA.RDLENGTH == 0) //RDATA must be present to add record
-                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                     switch (uRecord.Type)
                                     {
@@ -3507,13 +3862,13 @@ namespace DnsServerCore.Dns
                                         case DnsResourceRecordType.MAILA:
                                         case DnsResourceRecordType.MAILB:
                                         case DnsResourceRecordType.IXFR:
-                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                     }
                                 }
                                 else if (uRecord.Class == DnsClass.ANY)
                                 {
                                     if ((uRecord.TTL != 0) || (uRecord.RDATA.RDLENGTH != 0))
-                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                     switch (uRecord.Type)
                                     {
@@ -3521,13 +3876,13 @@ namespace DnsServerCore.Dns
                                         case DnsResourceRecordType.MAILA:
                                         case DnsResourceRecordType.MAILB:
                                         case DnsResourceRecordType.IXFR:
-                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                     }
                                 }
                                 else if (uRecord.Class == DnsClass.NONE)
                                 {
                                     if ((uRecord.TTL != 0) || (uRecord.RDATA.RDLENGTH == 0)) //RDATA must be present for deletion
-                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                                     switch (uRecord.Type)
                                     {
@@ -3536,13 +3891,13 @@ namespace DnsServerCore.Dns
                                         case DnsResourceRecordType.MAILA:
                                         case DnsResourceRecordType.MAILB:
                                         case DnsResourceRecordType.IXFR:
-                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                     }
                                 }
                                 else
                                 {
                                     //FORMERR
-                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
                                 }
                             }
 
@@ -3574,6 +3929,15 @@ namespace DnsServerCore.Dns
                                 }
                             }
 
+                            DnsDatagram FailUpdate(DnsResponseCode rcode)
+                            {
+                                RevertOriginalRRSets();
+                                zoneInfo.ApexZone.AbortAtomicUpdate();
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, rcode, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                            }
+
+                            zoneInfo.ApexZone.BeginAtomicUpdate();
+
                             try
                             {
                                 foreach (DnsResourceRecord uRecord in request.Authority)
@@ -3586,8 +3950,7 @@ namespace DnsServerCore.Dns
                                             if (_authZoneManager.EnabledNameExists(zoneInfo.Name, uRecord.Name) && (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count == 0))
                                             {
                                                 //current name exists and has non-CNAME records so cannot add CNAME record
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             IReadOnlyList<DnsResourceRecord> existingRRSet = _authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, uRecord.Type);
@@ -3603,8 +3966,13 @@ namespace DnsServerCore.Dns
                                         {
                                             if (!uRecord.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase) && (_authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.NS).Count > 0))
                                             {
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
+                                            }
+
+                                            if (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
+                                            {
+                                                //CNAME exclusivity also covers DNAME (RFC 6672 section 2.3 / RFC 2136 YXRRSet)
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             IReadOnlyList<DnsResourceRecord> existingRRSet = _authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, uRecord.Type);
@@ -3638,14 +4006,12 @@ namespace DnsServerCore.Dns
                                             if (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
                                             {
                                                 //current name contains CNAME so cannot add non-CNAME record
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             if ((uRecord.Type == DnsResourceRecordType.NS) && !uRecord.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase) && (_authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.DNAME).Count > 0))
                                             {
-                                                RevertOriginalRRSets();
-                                                return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.YXRRSet, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                                                return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
                                             IReadOnlyList<DnsResourceRecord> existingRRSet = _authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, uRecord.Type);
@@ -3761,11 +4127,14 @@ namespace DnsServerCore.Dns
                             }
                             catch
                             {
-                                //revert
+                                //revert without advancing SOA (still inside atomic update)
                                 RevertOriginalRRSets();
+                                zoneInfo.ApexZone.AbortAtomicUpdate();
 
                                 throw;
                             }
+
+                            zoneInfo.ApexZone.CommitAtomicUpdate();
                         }
 
                         _authZoneManager.SaveZoneFile(zoneInfo.Name);
@@ -3773,7 +4142,12 @@ namespace DnsServerCore.Dns
                         _log.Write(remoteEP, protocol, "DNS Server successfully processed a zone UPDATE request for zone: " + zoneInfo.DisplayName);
 
                         //NOERROR
-                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                        return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                        }
+                        finally
+                        {
+                            zoneInfo.ApexZone.ExitUpdate();
+                        }
                     }
 
                 case AuthZoneType.Secondary:
@@ -3782,7 +4156,7 @@ namespace DnsServerCore.Dns
                     {
                         //check for permissions
                         if (!await IsUpdatePermittedAsync())
-                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
                         //forward to primary
                         IReadOnlyList<NameServerAddress> primaryNameServerAddresses;
@@ -3869,7 +4243,7 @@ namespace DnsServerCore.Dns
                     }
 
                 default:
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NotAuth, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NotAuth, request.Question) { Tag = DnsServerResponseType.Authoritative };
             }
         }
 
@@ -3877,7 +4251,7 @@ namespace DnsServerCore.Dns
         {
             AuthZoneInfo zoneInfo = _authZoneManager.GetAuthZoneInfo(request.Question[0].Name);
             if ((zoneInfo is null) || !zoneInfo.ApexZone.IsActive)
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
 
             switch (zoneInfo.Type)
             {
@@ -3888,7 +4262,7 @@ namespace DnsServerCore.Dns
                     break;
 
                 default:
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
             }
 
             async Task<bool> IsZoneNameServerAllowedAsync(ApexZone apexZone)
@@ -3954,39 +4328,37 @@ namespace DnsServerCore.Dns
                 }
             }
 
-            if (!isInZoneTransferAllowedList)
-            {
-                ApexZone apexZone = zoneInfo.ApexZone;
+            ApexZone apexZone = zoneInfo.ApexZone;
 
-                CatalogZone catalogZone = apexZone.CatalogZone;
-                if (catalogZone is not null)
+            CatalogZone catalogZone = apexZone.CatalogZone;
+            if (catalogZone is not null)
+            {
+                if (!apexZone.OverrideCatalogZoneTransfer)
+                    apexZone = catalogZone; //use catalog zone transfer options
+            }
+            else
+            {
+                SecondaryCatalogZone secondaryCatalogZone = apexZone.SecondaryCatalogZone;
+                if (secondaryCatalogZone is not null)
                 {
                     if (!apexZone.OverrideCatalogZoneTransfer)
-                        apexZone = catalogZone; //use catalog zone transfer options
+                        apexZone = secondaryCatalogZone; //use secondary zone transfer options
                 }
-                else
-                {
-                    SecondaryCatalogZone secondaryCatalogZone = apexZone.SecondaryCatalogZone;
-                    if (secondaryCatalogZone is not null)
-                    {
-                        if (!apexZone.OverrideCatalogZoneTransfer)
-                            apexZone = secondaryCatalogZone; //use secondary zone transfer options
-                    }
-                }
+            }
 
-                if (!await IsZoneTransferAllowed(apexZone))
-                {
-                    _log.Write(remoteEP, protocol, "DNS Server refused a zone transfer request since the request IP address is not allowed by the zone: " + zoneInfo.DisplayName);
+            //the global allowlist may authorize the peer network, but per-zone TSIG is still required
+            if (!isInZoneTransferAllowedList && !await IsZoneTransferAllowed(apexZone))
+            {
+                _log.Write(remoteEP, protocol, "DNS Server refused a zone transfer request since the request IP address is not allowed by the zone: " + zoneInfo.DisplayName);
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
-                }
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+            }
 
-                if (!IsTsigAuthenticated(apexZone))
-                {
-                    _log.Write(remoteEP, protocol, "DNS Server refused a zone transfer request since the request is missing TSIG auth required by the zone: " + zoneInfo.DisplayName);
+            if (!IsTsigAuthenticated(apexZone))
+            {
+                _log.Write(remoteEP, protocol, "DNS Server refused a zone transfer request since the request is missing TSIG auth required by the zone: " + zoneInfo.DisplayName);
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
-                }
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
             }
 
             _log.Write(remoteEP, protocol, "DNS Server received zone transfer request for zone: " + zoneInfo.DisplayName);
@@ -3995,10 +4367,11 @@ namespace DnsServerCore.Dns
 
             if (request.Question[0].Type == DnsResourceRecordType.IXFR)
             {
-                if ((request.Authority.Count == 1) && (request.Authority[0].Type == DnsResourceRecordType.SOA))
+                //RFC 1995 §2: Authority SOA owner must be the IXFR zone name
+                if ((request.Authority.Count == 1) && (request.Authority[0].Type == DnsResourceRecordType.SOA) && request.Authority[0].Name.Equals(request.Question[0].Name, StringComparison.OrdinalIgnoreCase))
                     xfrRecords = _authZoneManager.QueryIncrementalZoneTransferRecords(request.Question[0].Name, request.Authority[0]);
                 else
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
             }
             else
             {
@@ -4041,7 +4414,7 @@ namespace DnsServerCore.Dns
                 }
             }
 
-            DnsDatagram xfrResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, xfrRecords, udpPayloadSize: request.EDNS is null ? ushort.MinValue : _udpPayloadSize, options: eDnsOptions) { Tag = DnsServerResponseType.Authoritative };
+            DnsDatagram xfrResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, xfrRecords, udpPayloadSize: request.EDNS is null ? ushort.MinValue : _udpPayloadSize, options: eDnsOptions) { Tag = DnsServerResponseType.Authoritative };
             xfrResponse = xfrResponse.Split();
 
             //update notify failed list
@@ -4428,11 +4801,11 @@ namespace DnsServerCore.Dns
                 if (!DnsClient.IsDomainNameValid(cnameDomain))
                 {
                     //do not resolve invalid domain name
-                    newResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.FormatError, request.Question);
+                    newResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question);
                     break;
                 }
 
-                DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, new DnsQuestionRecord[] { new DnsQuestionRecord(cnameDomain, request.Question[0].Type, request.Question[0].Class) }, null, null, null, _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, eDnsClientSubnetOption);
+                DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, new DnsQuestionRecord[] { new DnsQuestionRecord(cnameDomain, request.Question[0].Type, request.Question[0].Class) }, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, eDnsClientSubnetOption);
                 SetForwardedClient(newRequest, GetForwardedClient(request));
 
                 //query authoritative zone first
@@ -4590,12 +4963,17 @@ namespace DnsServerCore.Dns
                         new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Other, "CNAME loop detected at " + cnameLoopDetectedDomain + "."))
                     };
                 }
+                else if (queryCount >= MAX_CNAME_HOPS)
+                {
+                    rcode = DnsResponseCode.ServerFailure;
+                    options = new List<EDnsOption>(4)
+                    {
+                        new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Other, "CNAME/DNAME hop limit exceeded."))
+                    };
+                }
                 else
                 {
-                    if (queryCount >= MAX_CNAME_HOPS)
-                        rcode = DnsResponseCode.ServerFailure;
-                    else
-                        rcode = newResponse.RCODE;
+                    rcode = newResponse.RCODE;
                 }
 
                 if (newAuthority.Count == 0)
@@ -4643,7 +5021,7 @@ namespace DnsServerCore.Dns
                         additional = newAdditional;
                     }
 
-                    finalResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, isAuthoritativeAnswer, false, request.RecursionDesired, isRecursionAllowed, authenticData, request.CheckingDisabled, rcode, request.Question, newAnswer, authority, additional, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = response.Tag };
+                    finalResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, isAuthoritativeAnswer, false, request.RecursionDesired, isRecursionAllowed, authenticData, request.CheckingDisabled, rcode, request.Question, newAnswer, authority, additional, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = response.Tag };
                 }
             }
 
@@ -4708,7 +5086,7 @@ namespace DnsServerCore.Dns
                 if (queryIsAllowed || string.IsNullOrEmpty(domain) || !DnsClient.IsDomainNameValid(domain))
                     return null;
 
-                DnsDatagram aliasRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(domain, request.Question[0].Type, request.Question[0].Class)], null, null, null, _udpPayloadSize);
+                DnsDatagram aliasRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [new DnsQuestionRecord(domain, request.Question[0].Type, request.Question[0].Class)], null, null, null, _udpPayloadSize);
 
                 if (request.Metadata is not null)
                     aliasRequest.SetMetadata(request.Metadata.NameServer);
@@ -4747,7 +5125,7 @@ namespace DnsServerCore.Dns
                         return Array.Empty<DnsResourceRecord>();
                     }
 
-                    DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, new DnsQuestionRecord[] { new DnsQuestionRecord(lastDomain, request.Question[0].Type, request.Question[0].Class) }, null, null, null, _udpPayloadSize, _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, eDnsClientSubnetOption);
+                    DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, new DnsQuestionRecord[] { new DnsQuestionRecord(lastDomain, request.Question[0].Type, request.Question[0].Class) }, null, null, null, _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, eDnsClientSubnetOption);
                     SetForwardedClient(newRequest, GetForwardedClient(request));
 
                     //query authoritative zone first
@@ -4907,7 +5285,7 @@ namespace DnsServerCore.Dns
 
                 // the alias name exists, so an empty block must not negative-cache it
                 IReadOnlyList<DnsResourceRecord> blockedAuthority = (queryName is null) ? null : GetAliasNodataAuthority(queryName, response.Authority);
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, null, blockedAuthority, blockedAliasResponse.Additional) { Tag = blockedAliasResponse.Tag };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, blockedAuthority, blockedAliasResponse.Additional) { Tag = blockedAliasResponse.Tag };
             }
 
             DnsResponseCode rcode = DnsResponseCode.NoError;
@@ -5021,7 +5399,7 @@ namespace DnsServerCore.Dns
 
                         IReadOnlyList<DnsResourceRecord> answer = [new DnsResourceRecord(question.Name, DnsResourceRecordType.TXT, question.Class, _blockingAnswerTtl, new DnsTXTRecordData("source=blocked-zone; domain=" + blockedDomain))];
 
-                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, recursionAvailable, false, false, DnsResponseCode.NoError, request.Question, answer) { Tag = DnsServerResponseType.Blocked };
+                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, recursionAvailable, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer) { Tag = DnsServerResponseType.Blocked };
                     }
                     else
                     {
@@ -5057,7 +5435,7 @@ namespace DnsServerCore.Dns
                                 if (parentDomain is null)
                                     parentDomain = string.Empty;
 
-                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, recursionAvailable, false, false, DnsResponseCode.NxDomain, request.Question, null, [new DnsResourceRecord(parentDomain, DnsResourceRecordType.SOA, question.Class, _blockingAnswerTtl, _blockedZoneManager.DnsSOARecord)], null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Blocked };
+                                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, recursionAvailable, false, request.CheckingDisabled, DnsResponseCode.NxDomain, request.Question, null, [new DnsResourceRecord(parentDomain, DnsResourceRecordType.SOA, question.Class, _blockingAnswerTtl, _blockedZoneManager.DnsSOARecord)], null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Blocked };
 
                             default:
                                 throw new InvalidOperationException();
@@ -5114,7 +5492,7 @@ namespace DnsServerCore.Dns
                                 break;
                         }
 
-                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, recursionAvailable, false, false, DnsResponseCode.NoError, request.Question, answer, authority, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Blocked };
+                        return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, recursionAvailable, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer, authority, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Blocked };
                     }
                 }
             }
@@ -5206,7 +5584,7 @@ namespace DnsServerCore.Dns
                 if (string.IsNullOrEmpty(aliasDomain) || !DnsClient.IsDomainNameValid(aliasDomain))
                     continue;
 
-                DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(aliasDomain, request.Question[0].Type, request.Question[0].Class)], null, null, null, _udpPayloadSize);
+                DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [new DnsQuestionRecord(aliasDomain, request.Question[0].Type, request.Question[0].Class)], null, null, null, _udpPayloadSize);
 
                 if (request.Metadata is not null)
                     newRequest.SetMetadata(request.Metadata.NameServer);
@@ -5234,7 +5612,7 @@ namespace DnsServerCore.Dns
                     answer.AddRange(blockedAnswer);
 
                 //include blocked response additional section to pass on Extended DNS Errors
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, response.RecursionDesired, response.RecursionAvailable, false, false, blockedResponse.RCODE, request.Question, answer, blockedResponse.Authority, blockedResponse.Additional) { Tag = blockedResponse.Tag };
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, blockedResponse.RCODE, request.Question, answer, blockedResponse.Authority, blockedResponse.Additional) { Tag = blockedResponse.Tag };
             }
 
             return response;
@@ -5303,6 +5681,20 @@ namespace DnsServerCore.Dns
             return response;
         }
 
+        //RFC 8767: try stale after waiting up to maxWait, leaving ~200ms before the client timeout when possible.
+        //Clamp so a short clientTimeout never yields a negative wait that then inflates the second wait.
+        internal static void GetServeStaleWaitIntervals(int clientTimeout, int serveStaleMaxWaitTime, out int waitTimeout, out int remainingTimeout)
+        {
+            if (clientTimeout < 0)
+                clientTimeout = 0;
+
+            if (serveStaleMaxWaitTime < 0)
+                serveStaleMaxWaitTime = 0;
+
+            waitTimeout = Math.Min(serveStaleMaxWaitTime, Math.Max(0, clientTimeout - SERVE_STALE_TIME_DIFFERENCE));
+            remainingTimeout = Math.Max(0, clientTimeout - waitTimeout);
+        }
+
         internal static NetworkAddress SelectClientSubnet(IPAddress clientAddress, IPAddress ecsAddress, byte ecsPrefixLength, byte maximumPrefixLength)
         {
             if ((clientAddress is null) || (ecsAddress is null) || (ecsPrefixLength == 0) || (maximumPrefixLength == 0))
@@ -5326,6 +5718,15 @@ namespace DnsServerCore.Dns
                 return stated;
 
             return new NetworkAddress(ecsAddress, prefixLength);
+        }
+
+        //RFC 7871 §7.1.3/§7.3: client SourcePrefixLength must match the query; keep upstream SCOPE
+        internal static EDnsOption RebuildResponseClientSubnet(EDnsClientSubnetOptionData requestEcs, EDnsClientSubnetOptionData responseEcs)
+        {
+            ArgumentNullException.ThrowIfNull(requestEcs);
+            ArgumentNullException.ThrowIfNull(responseEcs);
+
+            return new EDnsOption(EDnsOptionCode.EDNS_CLIENT_SUBNET, new EDnsClientSubnetOptionData(requestEcs.SourcePrefixLength, responseEcs.ScopePrefixLength, requestEcs.Address));
         }
 
         private async Task<DnsDatagram> RecursiveResolveAsync(DnsDatagram request, IPEndPoint remoteEP, IReadOnlyList<DnsResourceRecord> conditionalForwarders, bool dnssecValidation, bool cachePrefetchOperation, bool skipDnsAppAuthoritativeRequestHandlers, int clientTimeout, DnsClient.ResolverContext context)
@@ -5514,7 +5915,7 @@ namespace DnsServerCore.Dns
 
             if (_serveStale)
             {
-                int waitTimeout = Math.Min(_serveStaleMaxWaitTime, clientTimeout - SERVE_STALE_TIME_DIFFERENCE); //200ms before client timeout or max 1800ms [RFC 8767]
+                GetServeStaleWaitIntervals(clientTimeout, _serveStaleMaxWaitTime, out int waitTimeout, out int remainingTimeout); //200ms before client timeout or max 1800ms [RFC 8767]
                 using CancellationTokenSource timeoutCancellationTokenSource = new CancellationTokenSource();
 
                 //wait till short timeout for response
@@ -5541,9 +5942,7 @@ namespace DnsServerCore.Dns
 
                     //no stale record was found
                     //wait till full timeout before responding as ServerFailure
-                    int timeout = clientTimeout - waitTimeout;
-
-                    if ((await Task.WhenAny(resolverTask, Task.Delay(timeout, timeoutCancellationTokenSource.Token)) == resolverTask) || (resolverTask.Status == TaskStatus.RanToCompletion))
+                    if ((remainingTimeout > 0) && ((await Task.WhenAny(resolverTask, Task.Delay(remainingTimeout, timeoutCancellationTokenSource.Token)) == resolverTask) || (resolverTask.Status == TaskStatus.RanToCompletion)))
                     {
                         //resolver signaled
                         timeoutCancellationTokenSource.Cancel(); //to stop delay task
@@ -5578,7 +5977,7 @@ namespace DnsServerCore.Dns
 
             //no response available; respond with ServerFailure
             EDnsOption[] options = [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Other, "Waiting for resolver. Please try again."))];
-            DnsDatagram waiting = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, request.CheckingDisabled, DnsResponseCode.ServerFailure, request.Question, null, null, null, request.EDNS is null ? (ushort)512 : _udpPayloadSize, dnssecValidation ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options);
+            DnsDatagram waiting = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, request.CheckingDisabled, DnsResponseCode.ServerFailure, request.Question, null, null, null, request.EDNS is null ? (ushort)512 : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options);
 
             if (request.EDNS is null)
                 return WithoutEdnsKeepingFailureReason(waiting);
@@ -6242,7 +6641,51 @@ namespace DnsServerCore.Dns
             }
         }
 
-        private DnsDatagram PrepareRecursiveResolveResponse(DnsDatagram request, RecursiveResolveResponse resolveResponse)
+        //RFC 8767: stale / expiry-reset answers must not claim AD even when DnssecStatus is Secure
+        //RFC 4035 §3.2.3: RRSIG status does not affect AD; only non-RRSIG RRsets must be Secure
+        internal static bool AreRecordsSecureAndFresh(IReadOnlyList<DnsResourceRecord> records)
+        {
+            if ((records is null) || (records.Count == 0))
+                return false;
+
+            bool sawNonRrsig = false;
+
+            foreach (DnsResourceRecord record in records)
+            {
+                if (record.IsStale || record.WasExpiryReset)
+                    return false;
+
+                if (record.Type == DnsResourceRecordType.RRSIG)
+                    continue;
+
+                if (record.DnssecStatus != DnssecStatus.Secure)
+                    return false;
+
+                sawNonRrsig = true;
+            }
+
+            return sawNonRrsig;
+        }
+
+        //RFC 4035 §3.2.3: AD requires all RRsets in Answer and Authority to be authentic (empty section is OK)
+        internal static bool AreResponseSectionsSecureAndFresh(IReadOnlyList<DnsResourceRecord> answer, IReadOnlyList<DnsResourceRecord> authority)
+        {
+            bool hasAnswer = (answer is not null) && (answer.Count > 0);
+            bool hasAuthority = (authority is not null) && (authority.Count > 0);
+
+            if (!hasAnswer && !hasAuthority)
+                return false;
+
+            if (hasAnswer && !AreRecordsSecureAndFresh(answer))
+                return false;
+
+            if (hasAuthority && !AreRecordsSecureAndFresh(authority))
+                return false;
+
+            return true;
+        }
+
+        internal DnsDatagram PrepareRecursiveResolveResponse(DnsDatagram request, RecursiveResolveResponse resolveResponse)
         {
             //get a tailored response for the request
             DnsDatagram response;
@@ -6320,6 +6763,7 @@ namespace DnsServerCore.Dns
                     //copy EDE & ECS options
                     List<EDnsOption> newOptions = new List<EDnsOption>(response.EDNS.Options.Count + response.DnsClientExtendedErrors.Count);
                     bool foundECS = false;
+                    EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption(true);
 
                     foreach (EDnsOption option in response.EDNS.Options)
                     {
@@ -6330,20 +6774,17 @@ namespace DnsServerCore.Dns
                                 break;
 
                             case EDnsOptionCode.EDNS_CLIENT_SUBNET:
-                                if (request.GetEDnsClientSubnetOption(true) is not null)
-                                    newOptions.Add(option); //request has ECS; keep ECS in response
+                                //RFC 7871 §7.1.3/§7.3: echo the client's SourcePrefixLength; keep upstream scope
+                                if (requestECS is not null)
+                                    newOptions.Add(RebuildResponseClientSubnet(requestECS, (EDnsClientSubnetOptionData)option.Data));
 
                                 foundECS = true;
                                 break;
                         }
                     }
 
-                    if (!foundECS)
-                    {
-                        EDnsClientSubnetOptionData requestECS = request.GetEDnsClientSubnetOption(true);
-                        if (requestECS is not null)
-                            newOptions.Add(new EDnsOption(EDnsOptionCode.EDNS_CLIENT_SUBNET, new EDnsClientSubnetOptionData(requestECS.SourcePrefixLength, 0, requestECS.Address))); //request has ECS; add ECS in response
-                    }
+                    if (!foundECS && (requestECS is not null))
+                        newOptions.Add(new EDnsOption(EDnsOptionCode.EDNS_CLIENT_SUBNET, new EDnsClientSubnetOptionData(requestECS.SourcePrefixLength, 0, requestECS.Address))); //request has ECS; add ECS in response
 
                     //copy dns client extended errors as options
                     foreach (EDnsExtendedDnsErrorOptionData ee in response.DnsClientExtendedErrors)
@@ -6391,34 +6832,8 @@ namespace DnsServerCore.Dns
                 }
             }
 
-            bool authenticData = false;
-
-            if (response.Answer.Count > 0)
-            {
-                authenticData = true;
-
-                foreach (DnsResourceRecord record in response.Answer)
-                {
-                    if (record.DnssecStatus != DnssecStatus.Secure)
-                    {
-                        authenticData = false;
-                        break;
-                    }
-                }
-            }
-            else if (response.Authority.Count > 0)
-            {
-                authenticData = true;
-
-                foreach (DnsResourceRecord record in response.Authority)
-                {
-                    if (record.DnssecStatus != DnssecStatus.Secure)
-                    {
-                        authenticData = false;
-                        break;
-                    }
-                }
-            }
+            //RFC 4035 §3.2.3 / RFC 8767: AD only when Answer and Authority are Secure and fresh
+            bool authenticData = AreResponseSectionsSecureAndFresh(response.Answer, response.Authority);
 
             DnsDatagram finalResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, true, true, authenticData, checkingDisabled, rCode, request.Question, answer, authority, additional);
             DnsDatagramMetadata metadata = response.Metadata;
@@ -6469,7 +6884,7 @@ namespace DnsServerCore.Dns
 
         DnsDatagram ServerFailure(DnsDatagram request, bool recursionAvailable, Exception ex, object tag)
         {
-            EDnsHeaderFlags flags = _dnssecValidation && request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None;
+            EDnsHeaderFlags flags = request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None;
             ushort payload = request.EDNS is null ? (ushort)512 : _udpPayloadSize;
             IReadOnlyList<EDnsOption> options = [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Other, QueryFailureReason(ex)))];
             DnsDatagram failure = new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, recursionAvailable, false, request.CheckingDisabled, DnsResponseCode.ServerFailure, request.Question, null, null, null, payload, flags, options) { Tag = tag };
@@ -8617,7 +9032,7 @@ namespace DnsServerCore.Dns
             public IReadOnlyList<DnsResourceRecord> ConditionalForwarders { get; }
         }
 
-        class RecursiveResolveResponse
+        internal class RecursiveResolveResponse
         {
             public RecursiveResolveResponse(DnsDatagram response, DnsDatagram checkingDisabledResponse)
             {

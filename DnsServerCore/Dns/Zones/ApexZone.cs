@@ -88,6 +88,13 @@ namespace DnsServerCore.Dns.Zones
         IReadOnlySet<string> _zoneTransferTsigKeyNames;
         readonly List<DnsResourceRecord> _zoneHistory; //for IXFR support
 
+        //RFC 2136: defer SOA serial / IXFR history / NOTIFY until the whole Update section succeeds
+        readonly SemaphoreSlim _updateGate = new SemaphoreSlim(1, 1);
+        int _atomicUpdateDepth;
+        bool _atomicUpdatePending;
+        List<DnsResourceRecord> _atomicDeletedRecords;
+        List<DnsResourceRecord> _atomicAddedRecords;
+
         AuthZoneNotify _notify;
         IReadOnlyCollection<IPAddress> _notifyNameServers;
         IReadOnlyCollection<IPAddress> _notifySecondaryCatalogNameServers;
@@ -415,6 +422,19 @@ namespace DnsServerCore.Dns.Zones
                 client.Retries = NOTIFY_RETRIES;
 
                 DnsDatagram notifyRequest = new DnsDatagram(0, false, DnsOpcode.Notify, true, false, false, false, false, false, DnsResponseCode.NoError, new DnsQuestionRecord[] { new DnsQuestionRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN) }, _entries[DnsResourceRecordType.SOA]);
+
+                if ((_zoneTransferTsigKeyNames is not null) && (_dnsServer.TsigKeys is not null))
+                {
+                    foreach (string keyName in _zoneTransferTsigKeyNames)
+                    {
+                        if (_dnsServer.TsigKeys.TryGetValue(keyName, out TsigKey key))
+                        {
+                            notifyRequest = notifyRequest.SignRequest(key, 300);
+                            break;
+                        }
+                    }
+                }
+
                 DnsDatagram response = await client.RawResolveAsync(notifyRequest);
 
                 switch (response.RCODE)
@@ -482,8 +502,64 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
+        internal Task EnterUpdateAsync()
+        {
+            return _updateGate.WaitAsync();
+        }
+
+        internal void ExitUpdate()
+        {
+            _updateGate.Release();
+        }
+
+        internal void BeginAtomicUpdate()
+        {
+            if (++_atomicUpdateDepth == 1)
+            {
+                _atomicUpdatePending = false;
+                _atomicDeletedRecords = new List<DnsResourceRecord>();
+                _atomicAddedRecords = new List<DnsResourceRecord>();
+            }
+        }
+
+        internal void CommitAtomicUpdate()
+        {
+            if (_atomicUpdateDepth <= 0)
+                throw new InvalidOperationException();
+
+            if (--_atomicUpdateDepth > 0)
+                return;
+
+            bool pending = _atomicUpdatePending;
+            List<DnsResourceRecord> deleted = _atomicDeletedRecords;
+            List<DnsResourceRecord> added = _atomicAddedRecords;
+            _atomicDeletedRecords = null;
+            _atomicAddedRecords = null;
+            _atomicUpdatePending = false;
+
+            if (pending)
+            {
+                CommitAndIncrementSerial(
+                    (deleted is not null) && (deleted.Count > 0) ? deleted : null,
+                    (added is not null) && (added.Count > 0) ? added : null);
+                TriggerNotify();
+            }
+        }
+
+        //Discard deferred serial/NOTIFY after restoring zone data. Mutations during restore stay deferred then drop.
+        internal void AbortAtomicUpdate()
+        {
+            _atomicUpdateDepth = 0;
+            _atomicUpdatePending = false;
+            _atomicDeletedRecords = null;
+            _atomicAddedRecords = null;
+        }
+
         public void TriggerNotify()
         {
+            if (_atomicUpdateDepth > 0)
+                return; //NOTIFY once when CommitAtomicUpdate finishes
+
             if (Disabled)
                 return;
 
@@ -706,6 +782,39 @@ namespace DnsServerCore.Dns.Zones
 
         internal virtual void CommitAndIncrementSerial(IReadOnlyList<DnsResourceRecord> deletedRecords = null, IReadOnlyList<DnsResourceRecord> addedRecords = null)
         {
+            if (_atomicUpdateDepth > 0)
+            {
+                //accumulate history until CommitAtomicUpdate; do not bump SOA yet
+                _atomicUpdatePending = true;
+
+                if (deletedRecords is not null)
+                    _atomicDeletedRecords.AddRange(deletedRecords);
+
+                if (addedRecords is not null)
+                {
+                    _atomicAddedRecords.AddRange(addedRecords);
+
+                    uint minExpiryTtl = 0u;
+
+                    foreach (DnsResourceRecord addedRecord in addedRecords)
+                    {
+                        uint expiryTtl = addedRecord.GetAuthGenericRecordInfo().ExpiryTtl;
+                        if (expiryTtl > 0u)
+                        {
+                            if (minExpiryTtl == 0u)
+                                minExpiryTtl = expiryTtl;
+                            else
+                                minExpiryTtl = Math.Min(minExpiryTtl, expiryTtl);
+                        }
+                    }
+
+                    if (minExpiryTtl > 0u)
+                        StartRecordExpiryTimer(minExpiryTtl);
+                }
+
+                return;
+            }
+
             _lastModified = DateTime.UtcNow;
 
             if (addedRecords is not null)
@@ -747,7 +856,8 @@ namespace DnsServerCore.Dns.Zones
                     }
                     else
                     {
-                        uint serial = GetNewSerial(oldSoa.Serial, 0, oldSoaRecord.GetAuthSOARecordInfo().UseSoaSerialDateScheme);
+                        //no SOA update RRset — increment only; do not treat 0 as an RFC 1982 candidate serial
+                        uint serial = GetNewSerial(oldSoa.Serial, null, oldSoaRecord.GetAuthSOARecordInfo().UseSoaSerialDateScheme);
 
                         newSoaRecord = new DnsResourceRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN, oldSoaRecord.TTL, new DnsSOARecordData(oldSoa.PrimaryNameServer, oldSoa.ResponsiblePerson, serial, oldSoa.Refresh, oldSoa.Retry, oldSoa.Expire, oldSoa.Minimum)) { Tag = oldSoaRecord.Tag };
                     }
@@ -836,6 +946,12 @@ namespace DnsServerCore.Dns.Zones
 
         protected static uint GetNewSerial(uint oldSerial, uint updateSerial, bool useSoaSerialDateScheme)
         {
+            return GetNewSerial(oldSerial, (uint?)updateSerial, useSoaSerialDateScheme);
+        }
+
+        //null updateSerial means "bump only" — never treat 0 as a wrap-around candidate (RFC 1982)
+        protected static uint GetNewSerial(uint oldSerial, uint? updateSerial, bool useSoaSerialDateScheme)
+        {
             if (useSoaSerialDateScheme)
             {
                 string strOldSerial = oldSerial.ToString();
@@ -877,17 +993,23 @@ namespace DnsServerCore.Dns.Zones
                 }
             }
 
-            //default
+            //default — RFC 2136 §3.4.2.2 / RFC 1982: adopt updateSerial only when newer in sequence space
             uint serial = oldSerial;
 
-            if (updateSerial > serial)
-                serial = updateSerial;
+            if (updateSerial.HasValue && DnsSOARecordData.IsZoneUpdateAvailable(serial, updateSerial.Value))
+                serial = updateSerial.Value;
             else if (serial < uint.MaxValue)
                 serial++;
             else
                 serial = 1;
 
             return serial;
+        }
+
+        //test hook for the non-SOA bump path (null update serial)
+        internal static uint GetNewSerialForTests(uint oldSerial, uint? updateSerial, bool useSoaSerialDateScheme)
+        {
+            return GetNewSerial(oldSerial, updateSerial, useSoaSerialDateScheme);
         }
 
         internal void SetSoaSerial(uint newSerial)
@@ -1103,6 +1225,13 @@ namespace DnsServerCore.Dns.Zones
         public uint GetZoneSoaMinimum()
         {
             return (_entries[DnsResourceRecordType.SOA][0].RDATA as DnsSOARecordData).Minimum;
+        }
+
+        public uint GetZoneNegativeCacheTtl()
+        {
+            //RFC 2308 §3 / RFC 9077: min(SOA TTL, SOA MINIMUM) for negative answers and NSEC/NSEC3
+            DnsResourceRecord soaRecord = _entries[DnsResourceRecordType.SOA][0];
+            return Math.Min(soaRecord.OriginalTtlValue, (soaRecord.RDATA as DnsSOARecordData).Minimum);
         }
 
         public abstract string GetZoneTypeName();

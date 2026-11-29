@@ -648,6 +648,9 @@ namespace DnsServerCore.HttpApi
                 if (IsHopByHopHeader(inHeader.Key) || ((connectionOptions is not null) && connectionOptions.Contains(inHeader.Key)))
                     continue; //skip client authorization, Host, and hop-by-hop headers
 
+                if (inHeader.Key.Equals("Host", StringComparison.OrdinalIgnoreCase))
+                    continue; //skip host header since it belongs to this node; HttpClient will set it from the target node url which is also used as TLS target host
+
                 if (!httpRequest.Headers.TryAddWithoutValidation(inHeader.Key, inHeader.Value.ToString()))
                 {
                     if (!inHttpRequest.HasFormContentType)

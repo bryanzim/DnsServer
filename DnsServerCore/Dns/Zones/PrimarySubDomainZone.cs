@@ -60,6 +60,7 @@ namespace DnsServerCore.Dns.Zones
                 switch (type)
                 {
                     case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
                     case DnsResourceRecordType.APP:
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
@@ -113,6 +114,7 @@ namespace DnsServerCore.Dns.Zones
                 switch (record.Type)
                 {
                     case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
                     case DnsResourceRecordType.APP:
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
@@ -232,8 +234,19 @@ namespace DnsServerCore.Dns.Zones
                     if (oldRecord.Type != newRecord.Type)
                         throw new InvalidOperationException("Old and new record types do not match.");
 
-                    if ((_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned) && newRecord.GetAuthGenericRecordInfo().Disabled)
-                        throw new DnsServerException("Cannot update record: disabling records in a signed zones is not supported.");
+                    if (_primaryZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned)
+                    {
+                        switch (newRecord.Type)
+                        {
+                            case DnsResourceRecordType.ANAME:
+                            case DnsResourceRecordType.ALIAS:
+                            case DnsResourceRecordType.APP:
+                                throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
+                        }
+
+                        if (newRecord.GetAuthGenericRecordInfo().Disabled)
+                            throw new DnsServerException("Cannot update record: disabling records in a signed zones is not supported.");
+                    }
 
                     if (newRecord.OriginalTtlValue > _primaryZone.GetZoneSoaExpire())
                         throw new DnsServerException("Cannot update record: TTL cannot be greater than SOA EXPIRE.");

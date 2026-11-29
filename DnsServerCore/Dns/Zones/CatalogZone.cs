@@ -259,6 +259,42 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
+        public void SetGroupProperty(string memberZoneName, string groupName = null)
+        {
+            //RFC 9432 §4.2: member group membership is a TXT on group.ext.<member>
+            string domain = "group.ext." + GetMemberZoneDomain(memberZoneName);
+
+            if (string.IsNullOrEmpty(groupName))
+            {
+                _dnsServer.AuthZoneManager.DeleteRecords(_name, domain, DnsResourceRecordType.TXT);
+            }
+            else
+            {
+                DnsResourceRecord record = new DnsResourceRecord(domain, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData(groupName.ToLowerInvariant()));
+                record.GetAuthGenericRecordInfo().LastModified = DateTime.UtcNow;
+
+                _dnsServer.AuthZoneManager.SetRecord(_name, record);
+            }
+        }
+
+        public void SetGroupAllowQueryProperty(string groupName, IReadOnlyCollection<NetworkAccessControl> acl = null)
+        {
+            //RFC 9432: group defaults live under group.<name>.zones.<catalog>
+            string domain = "allow-query.ext.group." + groupName.ToLowerInvariant() + ".zones." + _name;
+
+            if (acl is null)
+            {
+                _dnsServer.AuthZoneManager.DeleteRecords(_name, domain, DnsResourceRecordType.APL);
+            }
+            else
+            {
+                DnsResourceRecord record = new DnsResourceRecord(domain, DnsResourceRecordType.APL, DnsClass.IN, 0, NetworkAccessControl.ConvertToAPLRecordData(acl));
+                record.GetAuthGenericRecordInfo().LastModified = DateTime.UtcNow;
+
+                _dnsServer.AuthZoneManager.SetRecord(_name, record);
+            }
+        }
+
         public void SetAllowTransferProperty(IReadOnlyCollection<NetworkAccessControl> acl = null, string memberZoneName = null)
         {
             string domain = "allow-transfer.ext." + GetMemberZoneDomain(memberZoneName);

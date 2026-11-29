@@ -404,7 +404,7 @@ namespace DnsServerCore.Dns.Zones
             return count;
         }
 
-        public IReadOnlyList<DnsResourceRecord> QueryRecords(DnsResourceRecordType type, bool serveStale, bool skipSpecialCacheRecord, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet)
+        public IReadOnlyList<DnsResourceRecord> QueryRecords(DnsResourceRecordType type, bool serveStale, bool skipSpecialCacheRecord, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet, bool dnssecOk = false)
         {
             ConcurrentDictionary<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entries;
 
@@ -462,21 +462,47 @@ namespace DnsServerCore.Dns.Zones
                     }
 
                 case DnsResourceRecordType.ANY:
-                    List<DnsResourceRecord> anyRecords = new List<DnsResourceRecord>(entries.Count * 2);
-
-                    foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in entries)
                     {
-                        switch (entry.Key)
+                        //serve a cached NXDOMAIN for ANY before synthesizing a minimal answer; NODATA/failure for one type must not hide other RRsets
+                        foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in entries)
                         {
-                            case DnsResourceRecordType.DS:
-                            case DnsResourceRecordType.NS: //parent side NS
-                                continue;
+                            switch (entry.Key)
+                            {
+                                case DnsResourceRecordType.DS:
+                                case DnsResourceRecordType.NS: //parent side NS
+                                    continue;
+                            }
+
+                            IReadOnlyList<DnsResourceRecord> special = ValidateRRSet(entry.Value, serveStale, false);
+                            if ((special.Count > 0) && (special[0].RDATA is DnsCache.DnsSpecialCacheRecordData splRecord) && (splRecord.Type == DnsCache.DnsSpecialCacheRecordType.NegativeCache) && (splRecord.RCODE == DnsResponseCode.NxDomain))
+                                return special;
                         }
 
-                        anyRecords.AddRange(ValidateRRSet(entry.Value, serveStale, true));
-                    }
+                        //RFC 8482: do not dump every cached RRset for ANY
+                        foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in entries)
+                        {
+                            switch (entry.Key)
+                            {
+                                case DnsResourceRecordType.DS:
+                                case DnsResourceRecordType.NS: //parent side NS
+                                case DnsResourceRecordType.RRSIG:
+                                case DnsResourceRecordType.NSEC:
+                                case DnsResourceRecordType.NSEC3:
+                                    continue;
+                            }
 
-                    return anyRecords;
+                            IReadOnlyList<DnsResourceRecord> rrset = ValidateRRSet(entry.Value, serveStale, true);
+                            if (rrset.Count > 0)
+                            {
+                                if (dnssecOk)
+                                    return rrset; //under DO, one real RRset (RRSIG attached by CacheZoneManager)
+
+                                return [new DnsResourceRecord(_name, DnsResourceRecordType.HINFO, DnsClass.IN, 3600, new DnsHINFORecordData("RFC8482", ""))];
+                            }
+                        }
+
+                        return [];
+                    }
 
                 default:
                     {

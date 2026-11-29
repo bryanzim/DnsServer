@@ -246,11 +246,11 @@ namespace DnsServerCore.Dns.ZoneManagers
                         DnsResourceRecord soaRecord = new DnsResourceRecord(parentZone, DnsResourceRecordType.SOA, DnsClass.IN, _dnsServer.AuthZoneManager.DefaultSoaRecordTtl, new DnsSOARecordData(parentZone, _dnsServer.DefaultResponsiblePerson?.Address ?? "nobody.invalid", 1, 3600, 1200, 604800, _dnsServer.AuthZoneManager.DefaultSoaRecordTtl));
 
                         if (request.EDNS is null)
-                            return new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, true, true, false, false, DnsResponseCode.NxDomain, request.Question, authority: [soaRecord]);
+                            return new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, true, false, request.CheckingDisabled, DnsResponseCode.NxDomain, request.Question, authority: [soaRecord]);
 
                         EDnsOption option = new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Synthesized, "source=locally-served-dns-zones; domain=" + nonExistentZone));
 
-                        return new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, true, true, false, false, DnsResponseCode.NxDomain, request.Question, authority: [soaRecord], udpPayloadSize: _dnsServer.UdpPayloadSize, options: [option]);
+                        return new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, true, false, request.CheckingDisabled, DnsResponseCode.NxDomain, request.Question, authority: [soaRecord], udpPayloadSize: _dnsServer.UdpPayloadSize, options: [option]);
                     }
                 }
             }

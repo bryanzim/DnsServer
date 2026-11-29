@@ -274,7 +274,19 @@ namespace DnsServerCore.Dhcp
 
         public static DhcpMessage CreateReply(DhcpMessage request, IPAddress yiaddr, IPAddress siaddr, string sname, string file, IReadOnlyCollection<DhcpOption> options)
         {
-            return new DhcpMessage(DhcpMessageOpCode.BootReply, request.HardwareAddressType, request.TransactionId, request.SecondsElapsed, request.Flags, request.ClientIpAddress, yiaddr, siaddr, request.RelayAgentIpAddress, request.ClientHardwareAddress, sname, file, options);
+            //RFC 2131 Table 3: secs must be 0 in all server messages
+            return new DhcpMessage(DhcpMessageOpCode.BootReply, request.HardwareAddressType, request.TransactionId, [0, 0], request.Flags, request.ClientIpAddress, yiaddr, siaddr, request.RelayAgentIpAddress, request.ClientHardwareAddress, sname, file, options);
+        }
+
+        //RFC 2131 §4.3.2 / Table 3: DHCPNAK zeroes ciaddr/secs and sets the broadcast bit when giaddr is set
+        public static DhcpMessage CreateNakReply(DhcpMessage request, IReadOnlyCollection<DhcpOption> options)
+        {
+            DhcpMessageFlags flags = request.Flags;
+
+            if (!IPAddress.Any.Equals(request.RelayAgentIpAddress))
+                flags |= DhcpMessageFlags.Broadcast;
+
+            return new DhcpMessage(DhcpMessageOpCode.BootReply, request.HardwareAddressType, request.TransactionId, [0, 0], flags, IPAddress.Any, IPAddress.Any, IPAddress.Any, request.RelayAgentIpAddress, request.ClientHardwareAddress, null, null, options);
         }
 
         #endregion
@@ -356,6 +368,8 @@ namespace DnsServerCore.Dhcp
                     break;
 
                 case DhcpOptionCode.OptionOverload:
+                    //must parse before file/sname overload flags are read (RFC 2132 §9.3)
+                    option.ParseOptionValue();
                     _optionOverload = option as OptionOverloadOption;
                     break;
             }

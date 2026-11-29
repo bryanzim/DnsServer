@@ -1,4 +1,4 @@
-﻿/*
+/*
 Technitium DNS Server
 Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
@@ -326,12 +326,65 @@ namespace DnsServerCore.Dns.ZoneManagers
             return minExpiryTtl;
         }
 
+        //RFC 4035: ANAME/ALIAS/APP synthesis cannot be signed — refuse loading them into DNSSEC-signed zones
+        static void RejectUnsupportedSynthesisInSignedZoneRecords(IReadOnlyList<DnsResourceRecord> records)
+        {
+            bool hasDnsKey = false;
+            DnsResourceRecordType unsupportedType = DnsResourceRecordType.Unknown;
+
+            foreach (DnsResourceRecord record in records)
+            {
+                switch (record.Type)
+                {
+                    case DnsResourceRecordType.DNSKEY:
+                        hasDnsKey = true;
+                        break;
+
+                    case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
+                    case DnsResourceRecordType.APP:
+                        unsupportedType = record.Type;
+                        break;
+                }
+            }
+
+            if (hasDnsKey && (unsupportedType != DnsResourceRecordType.Unknown))
+                throw new DnsServerException("The record type [" + unsupportedType.ToString() + "] is not supported by DNSSEC signed primary zones.");
+        }
+
+        void RejectUnsupportedSynthesisForIncrementalTransfer(string zoneName, IReadOnlyList<IncrementalDifference> differences)
+        {
+            List<DnsResourceRecord> projected = new List<DnsResourceRecord>();
+            ListAllZoneRecords(zoneName, projected);
+
+            foreach (IncrementalDifference difference in differences)
+            {
+                foreach (DnsResourceRecord deleted in difference.DeletedRecords)
+                {
+                    for (int i = projected.Count - 1; i >= 0; i--)
+                    {
+                        if (projected[i].Equals(deleted))
+                        {
+                            projected.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+
+                projected.AddRange(difference.AddedRecords);
+            }
+
+            RejectUnsupportedSynthesisInSignedZoneRecords(projected);
+        }
+
         internal void LoadAndInitZone(AuthZoneInfo zoneInfo, IReadOnlyList<DnsResourceRecord> records)
         {
             ApexZone apexZone = zoneInfo.ApexZone;
             List<DnsResourceRecord> recordsMovedToChild = new List<DnsResourceRecord>();
             List<string> childZonesToSave = new List<string>();
             List<KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>>> namesForChildZones = new List<KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>>>();
+
+            RejectUnsupportedSynthesisInSignedZoneRecords(records);
 
             //load records
             foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> zoneEntry in DnsResourceRecord.GroupRecords(records))
@@ -2990,13 +3043,12 @@ namespace DnsServerCore.Dns.ZoneManagers
                 throw new InvalidOperationException("No SOA record was found for IXFR.");
 
             DnsResourceRecord currentSoaRecord = soaRecords[0];
-            uint clientSerial = (clientSoaRecord.RDATA as DnsSOARecordData).Serial;
+            DnsSOARecordData currentSoa = currentSoaRecord.RDATA as DnsSOARecordData;
+            DnsSOARecordData clientSoa = clientSoaRecord.RDATA as DnsSOARecordData;
 
-            if (clientSerial == (currentSoaRecord.RDATA as DnsSOARecordData).Serial)
-            {
-                //zone not modified
+            //RFC 1995 §2: same or newer client serial gets only the current SOA
+            if (!clientSoa.IsZoneUpdateAvailable(currentSoa))
                 return [currentSoaRecord];
-            }
 
             //find history record start from client serial
             IReadOnlyList<DnsResourceRecord> zoneHistory = authZone.ZoneHistory;
@@ -3005,7 +3057,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             while (index < zoneHistory.Count)
             {
                 //check difference sequence
-                if ((zoneHistory[index].RDATA as DnsSOARecordData).Serial == clientSerial)
+                if ((zoneHistory[index].RDATA as DnsSOARecordData).Serial == clientSoa.Serial)
                     break; //found history for client's serial
 
                 //skip to next difference sequence
@@ -3096,6 +3148,9 @@ namespace DnsServerCore.Dns.ZoneManagers
                     }
                 }
             }
+
+            //RFC 4035: refuse DNSKEY + unsigneable ANAME/ALIAS/APP before mutating the zone
+            RejectUnsupportedSynthesisInSignedZoneRecords(xfrRecords);
 
             //refuse the transfer before any name is removed or replaced
             foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> xfrEntry in xfrRecordsGroupedByDomain)
@@ -3270,6 +3325,9 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             foreach (IncrementalDifference difference in differences)
                 RejectProhibitedIncrementalRecords(zoneName, difference.DeletedRecords, difference.AddedRecords, transferredRecords);
+
+            //RFC 4035: refuse a post-IXFR state that would combine DNSKEY with ANAME/ALIAS/APP
+            RejectUnsupportedSynthesisForIncrementalTransfer(zoneName, differences);
 
             foreach (IncrementalDifference difference in differences)
             {
@@ -3755,6 +3813,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                 switch (type)
                 {
                     case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
                     case DnsResourceRecordType.APP:
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
@@ -3985,7 +4044,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                 return null; //no authority for requested zone
 
             if (!await IsQueryAllowedAsync(apexZone, remoteIP, forwardedClient))
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.Refused, request.Question);
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question);
 
             return await InternalQuery(request, isRecursionAllowed, zone, closest, delegation, apexZone, hasSubDomains, remoteIP, forwardedClient);
         }
@@ -4095,18 +4154,21 @@ namespace DnsServerCore.Dns.ZoneManagers
                                     newAuthority.AddRange(authority);
                                     newAuthority.AddRange(nsecRecords);
 
-                                    authority = newAuthority;
+                                    //RFC 2308 §3 / RFC 9077: clamp SOA + NSEC/NSEC3 + covering RRSIGs together
+                                    authority = WithNegativeCacheTtl(newAuthority);
                                 }
                             }
                         }
                     }
                 }
 
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, isRecursionAllowed, false, false, rCode, request.Question, answer, authority);
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, rCode, request.Question, answer, authority);
             }
             else
             {
                 //zone found
+                bool atDelegationCut = (delegation is not null) && delegation.IsActive && (delegation.Name.Length > apexZone.Name.Length);
+
                 if (question.Type == DnsResourceRecordType.DS)
                 {
                     if (zone is ApexZone)
@@ -4119,8 +4181,13 @@ namespace DnsServerCore.Dns.ZoneManagers
                         if (request.DnssecOk)
                             dnssecOk = delegation.AuthoritativeZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned;
                     }
+                    else if (atDelegationCut && !zone.Name.Equals(delegation.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        //DS for a name below the cut is answered with a referral (RFC 4035 §3.1.4.1)
+                        return await GetReferralResponse(request, dnssecOk, delegation, apexZone, remoteIP, forwardedClient);
+                    }
                 }
-                else if ((delegation is not null) && delegation.IsActive && (delegation.Name.Length > apexZone.Name.Length))
+                else if (atDelegationCut)
                 {
                     //zone is delegation
                     return await GetReferralResponse(request, dnssecOk, delegation, apexZone, remoteIP, forwardedClient);
@@ -4224,7 +4291,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                                     newAuthority.AddRange(authority);
                                     newAuthority.AddRange(nsecRecords);
 
-                                    authority = newAuthority;
+                                    //RFC 2308 §3 / RFC 9077: clamp SOA + NSEC/NSEC3 + covering RRSIGs together
+                                    authority = WithNegativeCacheTtl(newAuthority);
                                 }
                             }
                         }
@@ -4358,7 +4426,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                     }
                 }
 
-                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, isRecursionAllowed, false, false, rCode, request.Question, answer, authority, additional, _dnsServer.UdpPayloadSize, dnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, eDnsOptions);
+                return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, rCode, request.Question, answer, authority, additional, _dnsServer.UdpPayloadSize, dnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, eDnsOptions);
             }
         }
 
@@ -4589,19 +4657,13 @@ namespace DnsServerCore.Dns.ZoneManagers
                     case DnsResourceRecordType.SVCB:
                     case DnsResourceRecordType.HTTPS:
                         DnsSVCBRecordData svcb = refRecord.RDATA as DnsSVCBRecordData;
-                        string targetName = svcb.TargetName;
+                        string targetName = EffectiveSvcbTargetName(svcb.TargetName, refRecord.Name, svcb.SvcPriority == 0);
 
                         if (svcb.SvcPriority == 0)
                         {
-                            //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [draft-ietf-dnsop-svcb-https-12]
-                            if ((targetName.Length == 0) || targetName.Equals(refRecord.Name, StringComparison.OrdinalIgnoreCase))
+                            //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [RFC 9460]
+                            if (targetName is null)
                                 break;
-                        }
-                        else
-                        {
-                            //For ServiceMode SVCB RRs, if TargetName has the value ".", then the owner name of this record MUST be used as the effective TargetName [draft-ietf-dnsop-svcb-https-12]
-                            if (targetName.Length == 0)
-                                targetName = refRecord.Name;
                         }
 
                         await ResolveAdditionalRecords(refRecord, targetName, dnssecOk, additionalRecords, remoteIP, forwardedClient);
@@ -4610,6 +4672,18 @@ namespace DnsServerCore.Dns.ZoneManagers
             }
 
             return additionalRecords;
+        }
+
+        //RFC 9460: TargetName "." is the root label. AliasMode treats it as unavailable; ServiceMode uses the owner name.
+        static string EffectiveSvcbTargetName(string targetName, string ownerName, bool aliasMode)
+        {
+            if ((targetName is null) || (targetName.Length == 0) || targetName.Equals(".", StringComparison.Ordinal))
+                return aliasMode ? null : ownerName;
+
+            if (aliasMode && targetName.Equals(ownerName, StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            return targetName;
         }
 
         private async Task ResolveAdditionalRecords(DnsResourceRecord refRecord, string domain, bool dnssecOk, List<DnsResourceRecord> additionalRecords, IPAddress remoteIP, IPAddress forwardedClient = null)
@@ -4634,13 +4708,13 @@ namespace DnsServerCore.Dns.ZoneManagers
                     {
                         additionalRecords.AddRange(records);
 
-                        string targetName = svcb.TargetName;
+                        string targetName = EffectiveSvcbTargetName(svcb.TargetName, records[0].Name, svcb.SvcPriority == 0);
 
                         if (svcb.SvcPriority == 0)
                         {
                             //Alias mode
-                            if ((targetName.Length == 0) || targetName.Equals(records[0].Name, StringComparison.OrdinalIgnoreCase))
-                                break; //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [draft-ietf-dnsop-svcb-https-12]
+                            if (targetName is null)
+                                break; //For AliasMode SVCB RRs, a TargetName of "." indicates that the service is not available or does not exist [RFC 9460]
 
                             foreach (DnsResourceRecord additionalRecord in additionalRecords)
                             {
@@ -4655,8 +4729,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                         }
                         else
                         {
-                            //Service mode
-                            if (targetName.Length > 0)
+                            //Service mode — TargetName "." means the owner name (already applied above)
+                            if (!targetName.Equals(records[0].Name, StringComparison.OrdinalIgnoreCase))
                             {
                                 //continue to resolve A/AAAA for target name
                                 domain = targetName;
@@ -4768,7 +4842,7 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             IReadOnlyList<DnsResourceRecord> additional = await GetAdditionalRecords(authority, dnssecOk, remoteIP, forwardedClient);
 
-            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, null, authority, additional);
+            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, authority, additional);
         }
 
         private async Task<DnsDatagram> GetForwarderResponse(DnsDatagram request, AuthZone zone, SubDomainZone closestZone, ApexZone forwarderZone, IPAddress remoteIP, IPAddress forwardedClient = null)
@@ -4799,7 +4873,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                 authority = forwarderZone.QueryRecords(DnsResourceRecordType.FWD, false);
             }
 
-            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, null, authority);
+            return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, authority);
         }
 
         #endregion

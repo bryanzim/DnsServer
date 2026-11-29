@@ -6,6 +6,7 @@ using System.Net;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
+using TechnitiumLibrary.Net.Dns.EDnsOptions;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 using Xunit;
 
@@ -60,6 +61,26 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task CnameLoopReturnsServerFailureWithEde()
+        {
+            const string zone = "cname-loop-ede.example";
+            _dns.CreateZone(zone);
+            _dns.Set(zone, "a." + zone, DnsResourceRecordType.CNAME, new DnsCNAMERecordData("b." + zone));
+            _dns.Set(zone, "b." + zone, DnsResourceRecordType.CNAME, new DnsCNAMERecordData("a." + zone));
+
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("a." + zone, DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232);
+            DnsDatagram response = await _dns.QueryAsync(request);
+
+            Assert.Equal(DnsResponseCode.ServerFailure, response.RCODE);
+            Assert.NotNull(response.EDNS);
+            Assert.Contains(response.EDNS.Options, option =>
+                (option.Code == EDnsOptionCode.EXTENDED_DNS_ERROR) &&
+                (option.Data is EDnsExtendedDnsErrorOptionData ede) &&
+                ede.InfoCode == EDnsExtendedDnsErrorCode.Other &&
+                ede.ExtraText.Contains("loop", System.StringComparison.OrdinalIgnoreCase));
+        }
+
+        [Fact]
         public async Task NameWithAnotherTypeIsNodata()
         {
             const string zone = "nodata.example";
@@ -111,6 +132,24 @@ namespace DnsServerCore.Tests
             _dns.Add(zone, "delegated." + zone, DnsResourceRecordType.NS, new DnsNSRecordData("ns1.example.net"));
 
             DnsDatagram response = await _dns.QueryAsync("host.delegated." + zone, DnsResourceRecordType.A);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.False(response.AuthoritativeAnswer, DnsTest.Describe(response));
+            Assert.Empty(response.Answer);
+
+            DnsResourceRecord ns = DnsTest.Find(response.Authority, DnsResourceRecordType.NS, "delegated." + zone);
+            Assert.NotNull(ns);
+            Assert.Equal("ns1.example.net", ((DnsNSRecordData)ns.RDATA).NameServer, ignoreCase: true);
+        }
+
+        [Fact]
+        public async Task DsQueryBelowAnNsCutIsAReferral()
+        {
+            const string zone = "ds-referral.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "delegated." + zone, DnsResourceRecordType.NS, new DnsNSRecordData("ns1.example.net"));
+
+            DnsDatagram response = await _dns.QueryAsync("host.delegated." + zone, DnsResourceRecordType.DS);
 
             Assert.Equal(DnsResponseCode.NoError, response.RCODE);
             Assert.False(response.AuthoritativeAnswer, DnsTest.Describe(response));

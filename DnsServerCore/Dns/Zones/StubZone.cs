@@ -568,11 +568,26 @@ namespace DnsServerCore.Dns.Zones
         { get { return _expiry; } }
 
         public bool IsExpired
-        { get { return _isExpired; } }
+        {
+            get
+            {
+                //recompute on read so answers stop at SOA EXPIRE even before the refresh timer runs
+                if (!_isExpired && (DateTime.UtcNow > _expiry))
+                    _isExpired = true;
+
+                return _isExpired;
+            }
+        }
+
+        internal void SetExpiryStateForTests(DateTime expiry, bool isExpiredFlag)
+        {
+            _expiry = expiry;
+            _isExpired = isExpiredFlag;
+        }
 
         public override bool IsActive
         {
-            get { return !Disabled && !_isExpired; }
+            get { return !Disabled && !IsExpired; }
         }
 
         #endregion

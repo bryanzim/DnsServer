@@ -209,7 +209,8 @@ namespace FilterAaaa
             if (!filterDomain)
                 return response;
 
-            DnsDatagram aRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(qname, DnsResourceRecordType.A, DnsClass.IN)]);
+            //side A lookup must keep the client's CD so DNSSEC validation matches the AAAA request
+            DnsDatagram aRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [new DnsQuestionRecord(qname, DnsResourceRecordType.A, DnsClass.IN)]);
             DnsDatagram aResponse = await _dnsServer!.DirectQueryAsync(aRequest, remoteEP, 2000);
 
             if (aResponse.RCODE != DnsResponseCode.NoError)
@@ -244,11 +245,12 @@ namespace FilterAaaa
                     DnsResourceRecord[] authority;
 
                     if (soaRecord is not null)
-                        authority = [new DnsResourceRecord(soaRecord.Name, DnsResourceRecordType.SOA, DnsClass.IN, _defaultTtl, soaRecord.RDATA)];
+                        authority = [NegativeCache.WithNegativeCacheTtl([soaRecord])[0]];
                     else
-                        authority = [new DnsResourceRecord(qname, DnsResourceRecordType.SOA, DnsClass.IN, _defaultTtl, new DnsSOARecordData(_dnsServer.ServerDomain, _dnsServer.ResponsiblePerson.Address, 1, 3600, 900, 86400, _defaultTtl))];
+                        authority = [NegativeCache.WithNegativeCacheTtl([new DnsResourceRecord(qname, DnsResourceRecordType.SOA, DnsClass.IN, _defaultTtl, new DnsSOARecordData(_dnsServer.ServerDomain, _dnsServer.ResponsiblePerson.Address, 1, 3600, 900, 86400, _defaultTtl))])[0]];
 
-                    return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, false, response.RecursionDesired, response.RecursionAvailable, false, false, DnsResponseCode.NoError, response.Question, answer, authority) { Tag = response.Tag };
+                    //AD false for a synthesized NODATA; echo CD from the request (RFC 4035)
+                    return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, false, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, DnsResponseCode.NoError, response.Question, answer, authority) { Tag = response.Tag };
                 }
             }
 

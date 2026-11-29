@@ -1,4 +1,4 @@
-﻿/*
+/*
 Technitium DNS Server
 Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
@@ -267,6 +267,7 @@ namespace SplitHorizon
                 return Task.FromResult(response);
 
             List<DnsResourceRecord> newAnswer = new List<DnsResourceRecord>(response.Answer.Count);
+            bool translated = false;
 
             foreach (DnsResourceRecord answer in response.Answer)
             {
@@ -277,9 +278,14 @@ namespace SplitHorizon
                             IPAddress externalIp = (answer.RDATA as DnsARecordData).Address;
 
                             if (group.TryExternalToInternalTranslation(externalIp, out IPAddress internalIp))
+                            {
                                 newAnswer.Add(new DnsResourceRecord(answer.Name, answer.Type, answer.Class, answer.TTL, new DnsARecordData(internalIp)));
+                                translated = true;
+                            }
                             else
+                            {
                                 newAnswer.Add(answer);
+                            }
                         }
                         break;
 
@@ -288,10 +294,23 @@ namespace SplitHorizon
                             IPAddress externalIp = (answer.RDATA as DnsAAAARecordData).Address;
 
                             if (group.TryExternalToInternalTranslation(externalIp, out IPAddress internalIp))
+                            {
                                 newAnswer.Add(new DnsResourceRecord(answer.Name, answer.Type, answer.Class, answer.TTL, new DnsAAAARecordData(internalIp)));
+                                translated = true;
+                            }
                             else
+                            {
                                 newAnswer.Add(answer);
+                            }
                         }
+                        break;
+
+                    case DnsResourceRecordType.RRSIG:
+                        //rewritten A/AAAA are no longer covered by the original signature
+                        if (WillTranslateCoveredAddress(group, response.Answer, answer))
+                            break;
+
+                        newAnswer.Add(answer);
                         break;
 
                     default:
@@ -300,7 +319,48 @@ namespace SplitHorizon
                 }
             }
 
-            return Task.FromResult(response.Clone(newAnswer));
+            if (!translated)
+                return Task.FromResult(response.Clone(newAnswer));
+
+            //translated answers are not DNSSEC-authenticated (RFC 4035 §3.2.3)
+            return Task.FromResult(new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, response.Truncation, response.RecursionDesired, response.RecursionAvailable, false, request.CheckingDisabled, response.RCODE, response.Question, newAnswer, response.Authority, response.Additional) { Tag = response.Tag });
+        }
+
+        static bool WillTranslateCoveredAddress(Group group, IReadOnlyList<DnsResourceRecord> answers, DnsResourceRecord rrsig)
+        {
+            if (rrsig.RDATA is not DnsRRSIGRecordData signature)
+                return false;
+
+            switch (signature.TypeCovered)
+            {
+                case DnsResourceRecordType.A:
+                case DnsResourceRecordType.AAAA:
+                    break;
+
+                default:
+                    return false;
+            }
+
+            foreach (DnsResourceRecord answer in answers)
+            {
+                if (!answer.Name.Equals(rrsig.Name, StringComparison.OrdinalIgnoreCase) || (answer.Type != signature.TypeCovered))
+                    continue;
+
+                switch (answer.Type)
+                {
+                    case DnsResourceRecordType.A:
+                        if (group.TryExternalToInternalTranslation((answer.RDATA as DnsARecordData).Address, out _))
+                            return true;
+                        break;
+
+                    case DnsResourceRecordType.AAAA:
+                        if (group.TryExternalToInternalTranslation((answer.RDATA as DnsAAAARecordData).Address, out _))
+                            return true;
+                        break;
+                }
+            }
+
+            return false;
         }
 
         private bool TryReverseTranslation(string groupName, IPAddress internalIp, out IPAddress externalIp)
@@ -364,7 +424,7 @@ namespace SplitHorizon
 
             IReadOnlyList<DnsResourceRecord> answer = new DnsResourceRecord[] { new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, question.Class, 600, new DnsCNAMERecordData(externalIp.GetReverseDomain())) };
 
-            return Task.FromResult(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, answer));
+            return Task.FromResult(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer));
         }
 
         #endregion

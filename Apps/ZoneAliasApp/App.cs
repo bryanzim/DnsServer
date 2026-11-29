@@ -22,6 +22,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using TechnitiumLibrary;
 using TechnitiumLibrary.Net.Dns;
@@ -36,6 +37,7 @@ namespace ZoneAlias
         #region variables
 
         readonly static JsonDocumentOptions _jsonParseOptions = new JsonDocumentOptions() { CommentHandling = JsonCommentHandling.Skip };
+        readonly static AsyncLocal<HashSet<string>> _activeAliases = new AsyncLocal<HashSet<string>>();
 
         IDnsServer _dnsServer;
 
@@ -65,6 +67,26 @@ namespace ZoneAlias
 
             //dont return root zone
             return null;
+        }
+
+        //alias → zone edges; a cycle exists when a zone name is itself an alias that leads back
+        internal static bool HasAliasCycle(IReadOnlyDictionary<string, string> aliases)
+        {
+            foreach (string start in aliases.Keys)
+            {
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string current = start;
+
+                while (aliases.TryGetValue(current, out string next))
+                {
+                    if (!seen.Add(current))
+                        return true;
+
+                    current = next;
+                }
+            }
+
+            return false;
         }
 
         private bool IsZoneAlias(string domain, out string zone, out string alias)
@@ -293,6 +315,9 @@ namespace ZoneAlias
 
                 aliases.TrimExcess();
 
+                if (HasAliasCycle(aliases))
+                    throw new FormatException("Zone alias configuration contains a cycle.");
+
                 _aliases = aliases;
             }
             else
@@ -323,6 +348,13 @@ namespace ZoneAlias
             else
                 return null;
 
+            HashSet<string> active = _activeAliases.Value;
+            if ((active is not null) && active.Contains(alias))
+            {
+                //cyclic alias chain (e.g. a→b and b→a) must not recurse through DirectQuery
+                return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.ServerFailure, request.Question);
+            }
+
             DnsQuestionRecord newQuestion = new DnsQuestionRecord(newQname, question.Type, question.Class);
 
             ushort udpPayloadSize = ushort.MinValue;
@@ -346,6 +378,13 @@ namespace ZoneAlias
 
             DnsDatagram aliasRequest = new DnsDatagram(request.Identifier, false, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, [newQuestion], null, null, null, udpPayloadSize, ednsFlags, options);
 
+            if (active is null)
+            {
+                active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                _activeAliases.Value = active;
+            }
+
+            active.Add(alias);
             try
             {
                 DnsDatagram response = await _dnsServer.DirectQueryAsync(aliasRequest, remoteEP);
@@ -354,7 +393,7 @@ namespace ZoneAlias
                 IReadOnlyList<DnsResourceRecord> newAuthority = ConvertRecords(response.Authority, zone, alias);
                 IReadOnlyList<DnsResourceRecord> newAdditional = ConvertRecords(response.Additional, zone, alias);
 
-                return new DnsDatagram(request.Identifier, true, request.OPCODE, response.AuthoritativeAnswer, response.Truncation, request.RecursionDesired, isRecursionAllowed, false, false, response.RCODE, request.Question, newAnswer, newAuthority, newAdditional) { Tag = response.Tag };
+                return new DnsDatagram(request.Identifier, true, request.OPCODE, response.AuthoritativeAnswer, response.Truncation, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, response.RCODE, request.Question, newAnswer, newAuthority, newAdditional) { Tag = response.Tag };
             }
             catch (TimeoutException)
             { }
@@ -362,8 +401,14 @@ namespace ZoneAlias
             {
                 _dnsServer.WriteLog(ex);
             }
+            finally
+            {
+                active.Remove(alias);
+                if (active.Count == 0)
+                    _activeAliases.Value = null;
+            }
 
-            return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.ServerFailure, request.Question);
+            return new DnsDatagram(request.Identifier, true, request.OPCODE, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.ServerFailure, request.Question);
         }
 
         #endregion

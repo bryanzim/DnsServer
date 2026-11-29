@@ -832,7 +832,7 @@ namespace DnsServerCore.Dns.Zones
             addedRecords ??= new List<DnsResourceRecord>();
             deletedRecords ??= new List<DnsResourceRecord>();
 
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
 
             for (int i = 0; i < zones.Count; i++)
             {
@@ -905,7 +905,7 @@ namespace DnsServerCore.Dns.Zones
             List<DnsResourceRecord> partialNSec3Records = new List<DnsResourceRecord>(zones.Count);
             int apexLabelCount = DnsRRSIGRecordData.GetLabelCount(_name);
 
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
 
             //list all partial NSEC3 records
             foreach (AuthZone zone in zones)
@@ -1197,8 +1197,28 @@ namespace DnsServerCore.Dns.Zones
             TriggerNotify();
         }
 
+        //RFC 4035 / 6781: ZSK activation must not begin re-signing if unsigneable synthesis RRsets remain
+        internal void ThrowIfHasUnsupportedDnssecSynthesisRecords()
+        {
+            foreach (AuthZone zone in _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name))
+            {
+                foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in zone.Entries)
+                {
+                    switch (entry.Key)
+                    {
+                        case DnsResourceRecordType.ANAME:
+                        case DnsResourceRecordType.ALIAS:
+                        case DnsResourceRecordType.APP:
+                            throw new DnsServerException("The record type [" + entry.Key.ToString() + "] is not supported by DNSSEC signed primary zones.");
+                    }
+                }
+            }
+        }
+
         private void ActivateZskDnsKeys(IReadOnlyList<DnssecPrivateKey> zskPrivateKeys)
         {
+            ThrowIfHasUnsupportedDnssecSynthesisRecords();
+
             List<DnsResourceRecord> addedRecords = new List<DnsResourceRecord>();
             List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
 
@@ -1885,6 +1905,7 @@ namespace DnsServerCore.Dns.Zones
                                 case DnssecPrivateKeyState.Published:
                                 case DnssecPrivateKeyState.Ready:
                                 case DnssecPrivateKeyState.Active:
+                                case DnssecPrivateKeyState.Retired: //keep signing DNSKEY until the old DS expires at validators (RFC 6781 §4.1.2)
                                 case DnssecPrivateKeyState.Revoked:
                                     rrsigRecords.Add(privateKey.SignRRSet(_name, records, DNSSEC_SIGNATURE_INCEPTION_OFFSET, signatureValidityPeriod));
                                     break;
@@ -1897,6 +1918,7 @@ namespace DnsServerCore.Dns.Zones
                     throw new InvalidOperationException();
 
                 case DnsResourceRecordType.ANAME:
+                case DnsResourceRecordType.ALIAS:
                 case DnsResourceRecordType.APP:
                     throw new DnsServerException("Cannot sign RRSet: The record type [" + rrsetType.ToString() + "] is not supported by DNSSEC signed primary zones.");
 
@@ -2060,7 +2082,7 @@ namespace DnsServerCore.Dns.Zones
                 return;
             }
 
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
             AuthZone nextZone = _dnsServer.AuthZoneManager.FindNextSubDomainZone(_name, domain);
             string nextName = nextZone is null ? _name : nextZone.Name;
             DnsResourceRecord removedNsec = new DnsResourceRecord(domain, DnsResourceRecordType.NSEC, DnsClass.IN, ttl, new DnsNSECRecordData(nextName, new List<DnsResourceRecordType>() { DnsResourceRecordType.NSEC }));
@@ -2083,7 +2105,7 @@ namespace DnsServerCore.Dns.Zones
             if (_dnsServer.AuthZoneManager.SubDomainExistsFor(_name, domain))
                 return;
 
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
             PrimarySubDomainZone removedName = new PrimarySubDomainZone(this, domain);
             IReadOnlyList<DnsResourceRecord> nsec3Records = GetUpdatedNSec3RRSetFor(removedName, ttl, true);
             if (nsec3Records.Count == 0)
@@ -2186,7 +2208,7 @@ namespace DnsServerCore.Dns.Zones
 
         private void UpdateNSecRRSetFor(AuthZone zone)
         {
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
 
             IReadOnlyList<DnsResourceRecord> newNSecRecords = GetUpdatedNSecRRSetFor(zone, ttl);
             if (newNSecRecords.Count > 0)
@@ -2237,7 +2259,7 @@ namespace DnsServerCore.Dns.Zones
 
         private void UpdateNSec3RRSetFor(AuthZone zone)
         {
-            uint ttl = GetZoneSoaMinimum();
+            uint ttl = GetZoneNegativeCacheTtl();
             bool noSubDomainExistsForEmptyZone = (zone.IsEmpty || zone.HasOnlyNSec3Records()) && !_dnsServer.AuthZoneManager.SubDomainExistsFor(_name, zone.Name);
 
             IReadOnlyList<DnsResourceRecord> newNSec3Records = GetUpdatedNSec3RRSetFor(zone, ttl, noSubDomainExistsForEmptyZone);
@@ -2706,6 +2728,7 @@ namespace DnsServerCore.Dns.Zones
                 switch (type)
                 {
                     case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
                     case DnsResourceRecordType.APP:
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
@@ -2762,12 +2785,13 @@ namespace DnsServerCore.Dns.Zones
                         recordInfo.LastModified = DateTime.UtcNow;
                     }
 
-                    uint oldSoaMinimum = GetZoneSoaMinimum();
+                    //RFC 2308 §3 / RFC 9077: NSEC/NSEC3 TTLs track min(SOA TTL, MINIMUM)
+                    uint oldNegativeCacheTtl = GetZoneNegativeCacheTtl();
 
                     //setting new SOA
                     CommitAndIncrementSerial(null, records);
 
-                    if (oldSoaMinimum != newSoa.Minimum)
+                    if (oldNegativeCacheTtl != GetZoneNegativeCacheTtl())
                     {
                         switch (_dnssecStatus)
                         {
@@ -2818,6 +2842,7 @@ namespace DnsServerCore.Dns.Zones
                 switch (record.Type)
                 {
                     case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
                     case DnsResourceRecordType.APP:
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
@@ -2949,8 +2974,19 @@ namespace DnsServerCore.Dns.Zones
                     if (oldRecord.Type != newRecord.Type)
                         throw new InvalidOperationException("Old and new record types do not match.");
 
-                    if ((_dnssecStatus != AuthZoneDnssecStatus.Unsigned) && newRecord.GetAuthGenericRecordInfo().Disabled)
-                        throw new DnsServerException("Cannot update record: disabling records in a signed zones is not supported.");
+                    if (_dnssecStatus != AuthZoneDnssecStatus.Unsigned)
+                    {
+                        switch (newRecord.Type)
+                        {
+                            case DnsResourceRecordType.ANAME:
+                            case DnsResourceRecordType.ALIAS:
+                            case DnsResourceRecordType.APP:
+                                throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
+                        }
+
+                        if (newRecord.GetAuthGenericRecordInfo().Disabled)
+                            throw new DnsServerException("Cannot update record: disabling records in a signed zones is not supported.");
+                    }
 
                     if (newRecord.OriginalTtlValue > GetZoneSoaExpire())
                         throw new DnsServerException("Cannot update record: TTL cannot be greater than SOA EXPIRE.");

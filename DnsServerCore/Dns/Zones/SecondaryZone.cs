@@ -1126,7 +1126,16 @@ namespace DnsServerCore.Dns.Zones
         { get { return _expiry; } }
 
         public bool IsExpired
-        { get { return _isExpired; } }
+        {
+            get
+            {
+                //recompute on read so answers stop at SOA EXPIRE even before the refresh timer runs
+                if (!_isExpired && (DateTime.UtcNow > _expiry))
+                    _isExpired = true;
+
+                return _isExpired;
+            }
+        }
 
         public uint CurrentExpireValue
         {
@@ -1135,6 +1144,12 @@ namespace DnsServerCore.Dns.Zones
                 double expirySeconds = (_expiry - DateTime.UtcNow).TotalSeconds;
                 return expirySeconds > 0 ? Convert.ToUInt32(expirySeconds) : 0u;
             }
+        }
+
+        internal void SetExpiryStateForTests(DateTime expiry, bool isExpiredFlag)
+        {
+            _expiry = expiry;
+            _isExpired = isExpiredFlag;
         }
 
         public virtual bool ValidateZone
@@ -1164,7 +1179,7 @@ namespace DnsServerCore.Dns.Zones
 
         public override bool IsActive
         {
-            get { return !Disabled && !_isExpired && !_validationFailed; }
+            get { return !Disabled && !IsExpired && !_validationFailed; }
         }
 
         public IReadOnlyCollection<DnssecPrivateKey> DnssecPrivateKeys

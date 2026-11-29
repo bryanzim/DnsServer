@@ -131,7 +131,7 @@ namespace DnsServerCore.Dns.Zones
             string version = GetVersion();
             if ((version is null) || !version.Equals("2", StringComparison.OrdinalIgnoreCase))
             {
-                _dnsServer.LogManager.Write("Failed to provision Secondary Catalog zone '" + ToString() + "': catalog version not supported.");
+                await RejectUnsupportedCatalogVersionAsync();
                 return;
             }
 
@@ -194,7 +194,7 @@ namespace DnsServerCore.Dns.Zones
             string version = GetVersion();
             if ((version is null) || !version.Equals("2", StringComparison.OrdinalIgnoreCase))
             {
-                _dnsServer.LogManager.Write("Failed to provision Secondary Catalog zone '" + ToString() + "': catalog version not supported.");
+                await RejectUnsupportedCatalogVersionAsync();
                 return;
             }
 
@@ -258,18 +258,28 @@ namespace DnsServerCore.Dns.Zones
                                 {
                                     string memberZoneDomain = subdomain + "." + _name;
 
-                                    //a later difference in this transfer wins, so an add followed by a delete does not recreate the member
-                                    //a new label is a new membership, so the existing zone is removed and provisioned again
-                                    if (_membersIndex.TryGetValue(memberZoneName, out string existingMemberZoneDomain) && !existingMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase))
-                                        membersToRemove[memberZoneName] = null;
-                                    else
-                                        membersToRemove.Remove(memberZoneName);
+                                    //a later delete in this transfer still wins over an earlier add
+                                    //a second label for the same member is ignored so AXFR TryAdd and IXFR agree
+                                    if (membersToAdd.ContainsKey(memberZoneName))
+                                        break;
 
+                                    //RFC 9432 §5.6 zone reset: delete of the old unique label + add of the new one
+                                    //must reprovision; do not skip the add merely because the index still has the old label
+                                    if (_membersIndex.TryGetValue(memberZoneName, out string existingMemberZoneDomain) && !existingMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase) && !membersToRemove.ContainsKey(memberZoneName))
+                                        break;
+
+                                    membersToRemove.Remove(memberZoneName);
                                     membersToAdd[memberZoneName] = memberZoneDomain;
                                     membersToUpdate[memberZoneName] = memberZoneDomain;
                                 }
                                 else
                                 {
+                                    string memberZoneDomain = subdomain + "." + _name;
+
+                                    //ignore deletes of a non-indexed duplicate PTR while the indexed label still lists the member
+                                    if (_membersIndex.TryGetValue(memberZoneName, out string indexedMemberZoneDomain) && !indexedMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase))
+                                        break;
+
                                     membersToAdd.Remove(memberZoneName);
                                     membersToUpdate.Remove(memberZoneName);
                                     membersToRemove[memberZoneName] = null;
@@ -636,8 +646,9 @@ namespace DnsServerCore.Dns.Zones
                             ApexZone catalogApexZone = _dnsServer.AuthZoneManager.GetApexZone(newCatalogZoneName);
                             if (catalogApexZone is SecondaryCatalogZone secondaryCatalogZone)
                             {
-                                //found secondary catalog zone; transfer ownership to it
-                                memberApexZone.CatalogZoneName = secondaryCatalogZone._name;
+                                //RFC 9432 §5.6: migrate only once the member appears in the new catalog
+                                if (secondaryCatalogZone._membersIndex.ContainsKey(zoneName))
+                                    memberApexZone.CatalogZoneName = secondaryCatalogZone._name;
                             }
                             else
                             {
@@ -788,6 +799,23 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
+        //RFC 9432: unsupported catalog version must not leave provisioned members stranded against unusable catalog data
+        async Task RejectUnsupportedCatalogVersionAsync()
+        {
+            _dnsServer.LogManager.Write("Failed to provision Secondary Catalog zone '" + ToString() + "': catalog version not supported.");
+
+            if (_membersIndex.Count == 0)
+                return;
+
+            Dictionary<string, object> membersToRemove = new Dictionary<string, object>();
+            foreach (string memberName in _membersIndex.Keys)
+                membersToRemove.Add(memberName, null);
+
+            await AddAndRemoveMemberZonesAsync(membersToRemove, new Dictionary<string, string>());
+            _membersIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            _dnsServer.AuthZoneManager.SaveZoneFile(_name);
+        }
+
         private string GetVersion()
         {
             string domain = "version." + _name;
@@ -798,6 +826,21 @@ namespace DnsServerCore.Dns.Zones
 
             return null;
 
+        }
+
+        internal Task ApplyCatalogAfterZoneTransferAsync()
+        {
+            return FinalizeZoneTransferAsync();
+        }
+
+        internal Task ApplyCatalogAfterIncrementalTransferAsync(IReadOnlyList<DnsResourceRecord> historyRecords)
+        {
+            return FinalizeIncrementalZoneTransferAsync(historyRecords);
+        }
+
+        internal void ReplaceMembersIndexForTests(IReadOnlyDictionary<string, string> members)
+        {
+            _membersIndex = new Dictionary<string, string>(members, StringComparer.OrdinalIgnoreCase);
         }
 
         private string GetChangeOfOwnershipProperty(string memberZoneDomain)
@@ -822,16 +865,31 @@ namespace DnsServerCore.Dns.Zones
             return AuthZoneType.Primary;
         }
 
-        private static string SelectCatalogPrimaryTsigKeyName(List<Tuple<IPAddress, string>> primaries)
+        internal static string SelectCatalogPrimaryTsigKeyName(List<Tuple<IPAddress, string>> primaries)
         {
-            //an unkeyed address is listed before keyed ones; a null key must not hide a TSIG primary
-            foreach (Tuple<IPAddress, string> primary in primaries)
+            //Secondary zones support one TSIG key; keep the largest same-key primary set (null = unkeyed).
+            string selectedKey = null;
+            int selectedCount = 0;
+
+            for (int i = 0; i < primaries.Count; i++)
             {
-                if (primary.Item2 is not null)
-                    return primary.Item2;
+                string key = primaries[i].Item2;
+                int count = 0;
+
+                for (int j = 0; j < primaries.Count; j++)
+                {
+                    if (string.Equals(primaries[j].Item2, key, StringComparison.OrdinalIgnoreCase))
+                        count++;
+                }
+
+                if ((count > selectedCount) || ((count == selectedCount) && (selectedKey is null) && (key is not null)))
+                {
+                    selectedKey = key;
+                    selectedCount = count;
+                }
             }
 
-            return null;
+            return selectedKey;
         }
 
         private List<Tuple<IPAddress, string>> GetPrimariesProperty(string memberZoneDomain)
@@ -926,7 +984,28 @@ namespace DnsServerCore.Dns.Zones
             if (records.Count > 0)
                 return NetworkAccessControl.ConvertFromAPLRecordData(records[0].RDATA as DnsAPLRecordData);
 
+            //RFC 9432 §4.2: inherit catalog defaults from the member's group
+            string groupName = GetGroupProperty(memberZoneDomain);
+            if (!string.IsNullOrEmpty(groupName))
+            {
+                string groupDomain = "allow-query.ext.group." + groupName + ".zones." + _name;
+                records = _dnsServer.AuthZoneManager.GetRecords(_name, groupDomain, DnsResourceRecordType.APL);
+                if (records.Count > 0)
+                    return NetworkAccessControl.ConvertFromAPLRecordData(records[0].RDATA as DnsAPLRecordData);
+            }
+
             return [];
+        }
+
+        private string GetGroupProperty(string memberZoneDomain)
+        {
+            string domain = "group.ext." + memberZoneDomain;
+
+            IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
+            if (records.Count > 0)
+                return (records[0].RDATA as DnsTXTRecordData).GetText().ToLowerInvariant();
+
+            return null;
         }
 
         private IReadOnlyCollection<NetworkAccessControl> GetAllowTransferProperty(string memberZoneDomain)

@@ -291,24 +291,14 @@ namespace DnsServerCore.Dns.ZoneManagers
 
         private static bool IsAuthenticData(IReadOnlyList<DnsResourceRecord> records)
         {
-            if ((records is null) || (records.Count == 0))
-                return false;
-
-            foreach (DnsResourceRecord record in records)
-            {
-                if (record.DnssecStatus != DnssecStatus.Secure)
-                    return false;
-            }
-
-            return true;
+            //RFC 4035 §3.2.3 / RFC 8767: AD ignores RRSIG status; stale/expiry-reset still clear AD
+            return DnsServer.AreRecordsSecureAndFresh(records);
         }
 
         private static bool IsAuthenticResponse(IReadOnlyList<DnsResourceRecord> answer, IReadOnlyList<DnsResourceRecord> authority)
         {
-            if ((answer is not null) && (answer.Count > 0))
-                return IsAuthenticData(answer);
-
-            return IsAuthenticData(authority);
+            //RFC 4035 §3.2.3: AD requires all RRsets in Answer and Authority to be authentic
+            return DnsServer.AreResponseSectionsSecureAndFresh(answer, authority);
         }
 
         private void CacheMaintenanceTimerCallback(object state)
@@ -334,13 +324,18 @@ namespace DnsServerCore.Dns.ZoneManagers
 
         private static IReadOnlyList<DnsResourceRecord> AddDSRecordsTo(CacheZone delegation, bool serveStale, IReadOnlyList<DnsResourceRecord> nsRecords, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet)
         {
+            //RFC 4035 §3.1.1 / §3.2.1: under DO, include RRSIGs with DS/NSEC RRsets (mirror DnsCache.AddDSRecordsTo)
             IReadOnlyList<DnsResourceRecord> records = delegation.QueryRecords(DnsResourceRecordType.DS, serveStale, true, eDnsClientSubnet, advancedForwardingClientSubnet);
             if ((records.Count > 0) && (records[0].Type == DnsResourceRecordType.DS))
             {
-                List<DnsResourceRecord> newNSRecords = new List<DnsResourceRecord>(nsRecords.Count + records.Count);
+                List<DnsResourceRecord> newNSRecords = new List<DnsResourceRecord>(nsRecords.Count + records.Count + 1);
 
                 newNSRecords.AddRange(nsRecords);
                 newNSRecords.AddRange(records);
+
+                IReadOnlyList<DnsResourceRecord> rrsigRecords = records[0].GetCacheRecordInfo().RRSIGRecords;
+                if (rrsigRecords is not null)
+                    newNSRecords.AddRange(rrsigRecords);
 
                 return newNSRecords;
             }
@@ -349,10 +344,18 @@ namespace DnsServerCore.Dns.ZoneManagers
             IReadOnlyList<DnsResourceRecord> nsecRecords = nsRecords[0].GetCacheRecordInfo().NSECRecords;
             if (nsecRecords is not null)
             {
-                List<DnsResourceRecord> newNSRecords = new List<DnsResourceRecord>(nsRecords.Count + nsecRecords.Count);
+                List<DnsResourceRecord> newNSRecords = new List<DnsResourceRecord>(nsRecords.Count + (nsecRecords.Count * 2));
 
                 newNSRecords.AddRange(nsRecords);
-                newNSRecords.AddRange(nsecRecords);
+
+                foreach (DnsResourceRecord nsecRecord in nsecRecords)
+                {
+                    newNSRecords.Add(nsecRecord);
+
+                    IReadOnlyList<DnsResourceRecord> rrsigRecords = nsecRecord.GetCacheRecordInfo().RRSIGRecords;
+                    if (rrsigRecords is not null)
+                        newNSRecords.AddRange(rrsigRecords);
+                }
 
                 return newNSRecords;
             }
@@ -952,7 +955,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             if (zone is not null)
             {
                 //zone found
-                IReadOnlyList<DnsResourceRecord> answer = zone.QueryRecords(question.Type, serveStale, false, eDnsClientSubnet, advancedForwardingClientSubnet);
+                IReadOnlyList<DnsResourceRecord> answer = zone.QueryRecords(question.Type, serveStale, false, eDnsClientSubnet, advancedForwardingClientSubnet, dnssecOk);
                 if (answer.Count > 0)
                 {
                     //answer found in cache
@@ -984,9 +987,10 @@ namespace DnsServerCore.Dns.ZoneManagers
                             }
                         }
 
+                        bool isStaleSpecialAnswer = firstRR.WasExpiryReset || firstRR.IsStale;
                         IReadOnlyList<EDnsOption> specialOptions;
 
-                        if (firstRR.WasExpiryReset || firstRR.IsStale)
+                        if (isStaleSpecialAnswer)
                         {
                             List<EDnsOption> newOptions = new List<EDnsOption>(dnsSpecialCacheRecord.EDnsOptions.Count + 1);
 
@@ -1035,7 +1039,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                         {
                             bool authenticData = false;
 
-                            if (dnsSpecialCacheRecord.Type == DnsSpecialCacheRecordType.NegativeCache)
+                            //stale negative answers keep EDE Stale* but must not set AD (RFC 8767 / 4035)
+                            if (!isStaleSpecialAnswer && (dnsSpecialCacheRecord.Type == DnsSpecialCacheRecordType.NegativeCache))
                             {
                                 if (request.CheckingDisabled)
                                     authenticData = IsAuthenticResponse(dnsSpecialCacheRecord.OriginalAnswer, dnsSpecialCacheRecord.OriginalAuthority);
@@ -1107,6 +1112,15 @@ namespace DnsServerCore.Dns.ZoneManagers
                                 record.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
                         }
 
+                        if (authority is not null)
+                        {
+                            foreach (DnsResourceRecord record in authority)
+                            {
+                                if (record.IsStale)
+                                    record.ResetExpiry(_serveStaleResetTtl);
+                            }
+                        }
+
                         if (additional is not null)
                         {
                             foreach (DnsResourceRecord record in additional)
@@ -1163,7 +1177,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                         }
                     }
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && IsAuthenticData(answer), request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer, authority, additional, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && IsAuthenticResponse(answer, authority), request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer, authority, additional, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
                 }
             }
 
@@ -1209,6 +1223,15 @@ namespace DnsServerCore.Dns.ZoneManagers
                             if (record.IsStale)
                                 record.ResetExpiry(_serveStaleResetTtl); //reset expiry by 30 seconds so that resolver tries again only after 30 seconds as per RFC 8767
                         }
+
+                        if (authority is not null)
+                        {
+                            foreach (DnsResourceRecord record in authority)
+                            {
+                                if (record.IsStale)
+                                    record.ResetExpiry(_serveStaleResetTtl);
+                            }
+                        }
                     }
 
                     EDnsOption[] options = null;
@@ -1219,7 +1242,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                             options = [new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.StaleAnswer, record.Name.ToLowerInvariant() + " " + record.Type.ToString() + " " + record.Class.ToString()))];
                     }
 
-                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && IsAuthenticData(answer), request.CheckingDisabled, rCode, request.Question, answer, authority, null, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, dnssecOk && IsAuthenticResponse(answer, authority), request.CheckingDisabled, rCode, request.Question, answer, authority, null, request.EDNS is null ? ushort.MinValue : _dnsServer.UdpPayloadSize, ednsFlags, options);
                 }
             }
 

@@ -1,4 +1,4 @@
-﻿/*
+/*
 Technitium DNS Server
 Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
@@ -65,6 +65,26 @@ namespace Failover
         #endregion
 
         #region private
+
+        //Wildcard APP records must not key HTTP(S) health monitors on the query name:
+        //each unique qname would spawn a long-lived monitor and let clients steer Host/path.
+        internal static string GetHealthCheckHost(string questionName, string appRecordName)
+        {
+            if (appRecordName.StartsWith("*.", StringComparison.Ordinal))
+                return appRecordName.Substring(2);
+
+            return questionName;
+        }
+
+        internal static Uri BuildDefaultHealthCheckUrl(bool https, string questionName, string appRecordName)
+        {
+            string host = GetHealthCheckHost(questionName, appRecordName);
+
+            if (https)
+                return new Uri("https://" + host);
+
+            return new Uri("http://" + host);
+        }
 
         private void GetAnswers(JsonElement jsonAddresses, DnsQuestionRecord question, uint appRecordTtl, string healthCheck, Uri? healthCheckUrl, List<DnsResourceRecord> answers)
         {
@@ -188,10 +208,7 @@ namespace Failover
                             }
                             else
                             {
-                                if (hc.Type == HealthCheckType.Https)
-                                    healthCheckUrl = new Uri("https://" + question.Name);
-                                else
-                                    healthCheckUrl = new Uri("http://" + question.Name);
+                                healthCheckUrl = BuildDefaultHealthCheckUrl(hc.Type == HealthCheckType.Https, question.Name, appRecordName);
                             }
                         }
 
@@ -245,7 +262,7 @@ namespace Failover
                         if (answers.Count > 1)
                             answers.Shuffle();
 
-                        return Task.FromResult<DnsDatagram?>(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, answers));
+                        return Task.FromResult<DnsDatagram?>(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answers));
                     }
 
                 case DnsResourceRecordType.TXT:
@@ -272,10 +289,7 @@ namespace Failover
                             }
                             else
                             {
-                                if (hc.Type == HealthCheckType.Https)
-                                    healthCheckUrl = new Uri("https://" + question.Name);
-                                else
-                                    healthCheckUrl = new Uri("http://" + question.Name);
+                                healthCheckUrl = BuildDefaultHealthCheckUrl(hc.Type == HealthCheckType.Https, question.Name, appRecordName);
                             }
                         }
 
@@ -287,7 +301,7 @@ namespace Failover
                         if (jsonAppRecordData.TryGetProperty("secondary", out JsonElement jsonSecondary))
                             GetStatusAnswers(jsonSecondary, FailoverType.Secondary, question, 30, healthCheck, healthCheckUrl, answers);
 
-                        return Task.FromResult<DnsDatagram?>(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, false, DnsResponseCode.NoError, request.Question, answers));
+                        return Task.FromResult<DnsDatagram?>(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answers));
                     }
 
                 default:
