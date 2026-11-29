@@ -1197,8 +1197,28 @@ namespace DnsServerCore.Dns.Zones
             TriggerNotify();
         }
 
+        //RFC 4035 / 6781: ZSK activation must not begin re-signing if unsigneable synthesis RRsets remain
+        internal void ThrowIfHasUnsupportedDnssecSynthesisRecords()
+        {
+            foreach (AuthZone zone in _dnsServer.AuthZoneManager.GetApexZoneWithSubDomainZones(_name))
+            {
+                foreach (KeyValuePair<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entry in zone.Entries)
+                {
+                    switch (entry.Key)
+                    {
+                        case DnsResourceRecordType.ANAME:
+                        case DnsResourceRecordType.ALIAS:
+                        case DnsResourceRecordType.APP:
+                            throw new DnsServerException("The record type [" + entry.Key.ToString() + "] is not supported by DNSSEC signed primary zones.");
+                    }
+                }
+            }
+        }
+
         private void ActivateZskDnsKeys(IReadOnlyList<DnssecPrivateKey> zskPrivateKeys)
         {
+            ThrowIfHasUnsupportedDnssecSynthesisRecords();
+
             List<DnsResourceRecord> addedRecords = new List<DnsResourceRecord>();
             List<DnsResourceRecord> deletedRecords = new List<DnsResourceRecord>();
 
