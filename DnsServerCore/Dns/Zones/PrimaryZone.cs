@@ -1898,6 +1898,7 @@ namespace DnsServerCore.Dns.Zones
                     throw new InvalidOperationException();
 
                 case DnsResourceRecordType.ANAME:
+                case DnsResourceRecordType.ALIAS:
                 case DnsResourceRecordType.APP:
                     throw new DnsServerException("Cannot sign RRSet: The record type [" + rrsetType.ToString() + "] is not supported by DNSSEC signed primary zones.");
 
@@ -2707,6 +2708,7 @@ namespace DnsServerCore.Dns.Zones
                 switch (type)
                 {
                     case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
                     case DnsResourceRecordType.APP:
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
@@ -2820,6 +2822,7 @@ namespace DnsServerCore.Dns.Zones
                 switch (record.Type)
                 {
                     case DnsResourceRecordType.ANAME:
+                    case DnsResourceRecordType.ALIAS:
                     case DnsResourceRecordType.APP:
                         throw new DnsServerException("The record type is not supported by DNSSEC signed primary zones.");
 
