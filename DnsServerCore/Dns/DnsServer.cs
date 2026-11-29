@@ -6640,7 +6640,25 @@ namespace DnsServerCore.Dns
             }
         }
 
-        private DnsDatagram PrepareRecursiveResolveResponse(DnsDatagram request, RecursiveResolveResponse resolveResponse)
+        //RFC 8767: stale / expiry-reset answers must not claim AD even when DnssecStatus is Secure
+        internal static bool AreRecordsSecureAndFresh(IReadOnlyList<DnsResourceRecord> records)
+        {
+            if ((records is null) || (records.Count == 0))
+                return false;
+
+            foreach (DnsResourceRecord record in records)
+            {
+                if (record.DnssecStatus != DnssecStatus.Secure)
+                    return false;
+
+                if (record.IsStale || record.WasExpiryReset)
+                    return false;
+            }
+
+            return true;
+        }
+
+        internal DnsDatagram PrepareRecursiveResolveResponse(DnsDatagram request, RecursiveResolveResponse resolveResponse)
         {
             //get a tailored response for the request
             DnsDatagram response;
@@ -6787,34 +6805,13 @@ namespace DnsServerCore.Dns
                 }
             }
 
+            //RFC 4035 §3.2.3 / RFC 8767: AD only when Secure and not stale/expiry-reset (match CacheZoneManager.IsAuthenticData)
             bool authenticData = false;
 
             if (response.Answer.Count > 0)
-            {
-                authenticData = true;
-
-                foreach (DnsResourceRecord record in response.Answer)
-                {
-                    if (record.DnssecStatus != DnssecStatus.Secure)
-                    {
-                        authenticData = false;
-                        break;
-                    }
-                }
-            }
+                authenticData = AreRecordsSecureAndFresh(response.Answer);
             else if (response.Authority.Count > 0)
-            {
-                authenticData = true;
-
-                foreach (DnsResourceRecord record in response.Authority)
-                {
-                    if (record.DnssecStatus != DnssecStatus.Secure)
-                    {
-                        authenticData = false;
-                        break;
-                    }
-                }
-            }
+                authenticData = AreRecordsSecureAndFresh(response.Authority);
 
             DnsDatagram finalResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, true, true, authenticData, checkingDisabled, rCode, request.Question, answer, authority, additional);
             DnsDatagramMetadata metadata = response.Metadata;
@@ -9013,7 +9010,7 @@ namespace DnsServerCore.Dns
             public IReadOnlyList<DnsResourceRecord> ConditionalForwarders { get; }
         }
 
-        class RecursiveResolveResponse
+        internal class RecursiveResolveResponse
         {
             public RecursiveResolveResponse(DnsDatagram response, DnsDatagram checkingDisabledResponse)
             {
