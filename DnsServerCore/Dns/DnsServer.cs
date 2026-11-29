@@ -2049,7 +2049,9 @@ namespace DnsServerCore.Dns
 
                 if (sendTruncationResponse)
                 {
-                    response = new DnsDatagram(request.Identifier, true, request.OPCODE, false, true, request.RecursionDesired, recursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+                    //RFC 7873 / RFC 8945: QPM UDP slip (TC) echoes COOKIE and keeps TSIG when signed
+                    response = CreateQpmTruncationResponse(request, remoteEP, recursionAllowed);
+                    response = TrySignUdpResponse(request, response);
                 }
                 else
                 {
@@ -2358,27 +2360,39 @@ namespace DnsServerCore.Dns
         }
 
         //RFC 7873 §5.2.3 / §5.3: early error replies must still echo COOKIE when the query carried a Client Cookie
+        IReadOnlyList<EDnsOption> AppendResponseCookieOption(DnsDatagram request, IPEndPoint remoteEP, IReadOnlyList<EDnsOption> options = null)
+        {
+            if (request.EDNS is null)
+                return options;
+
+            switch (DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption))
+            {
+                case DnsCookies.CookieCheck.ClientOnly:
+                case DnsCookies.CookieCheck.Valid:
+                case DnsCookies.CookieCheck.BadCookie:
+                    if ((cookieOption is not null) && ((options is null) || !ContainsOption(options, EDnsOptionCode.COOKIE)))
+                    {
+                        List<EDnsOption> list = options is null ? new List<EDnsOption>(1) : new List<EDnsOption>(options);
+                        list.Add(DnsCookies.ToOption(cookieOption));
+                        return list;
+                    }
+                    break;
+            }
+
+            return options;
+        }
+
+        //RFC 7873: QPM UDP slip (TC=1) still echoes COOKIE / DO for EDNS clients
+        internal DnsDatagram CreateQpmTruncationResponse(DnsDatagram request, IPEndPoint remoteEP, bool isRecursionAllowed)
+        {
+            IReadOnlyList<EDnsOption> options = AppendResponseCookieOption(request, remoteEP);
+            return new DnsDatagram(request.Identifier, true, request.OPCODE, false, true, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
+        }
+
         DnsDatagram CreateEarlyExitResponse(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, bool isRecursionAllowed, DnsOpcode opcode, DnsResponseCode rcode, IReadOnlyList<EDnsOption> seedOptions = null)
         {
             ushort udpPayloadSize = request.EDNS is null ? ushort.MinValue : _udpPayloadSize;
-            IReadOnlyList<EDnsOption> options = seedOptions;
-
-            if (request.EDNS is not null)
-            {
-                switch (DnsCookies.Inspect(request.EDNS, remoteEP.Address, _dnsCookieSecret, out _, out byte[] cookieOption))
-                {
-                    case DnsCookies.CookieCheck.ClientOnly:
-                    case DnsCookies.CookieCheck.Valid:
-                    case DnsCookies.CookieCheck.BadCookie:
-                        if ((cookieOption is not null) && ((options is null) || !ContainsOption(options, EDnsOptionCode.COOKIE)))
-                        {
-                            List<EDnsOption> list = options is null ? new List<EDnsOption>(1) : new List<EDnsOption>(options);
-                            list.Add(DnsCookies.ToOption(cookieOption));
-                            options = list;
-                        }
-                        break;
-                }
-            }
+            IReadOnlyList<EDnsOption> options = AppendResponseCookieOption(request, remoteEP, seedOptions);
 
             return MaybeApplyEdnsResponsePadding(request, new DnsDatagram(request.Identifier, true, opcode, false, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, rcode, request.Question, null, null, null, udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative }, protocol);
         }
@@ -2407,7 +2421,7 @@ namespace DnsServerCore.Dns
         }
 
         //RFC 8945: keep TSIG on truncated/overflow UDP replies when the request was signed
-        DnsDatagram TrySignUdpResponse(DnsDatagram request, DnsDatagram response)
+        internal DnsDatagram TrySignUdpResponse(DnsDatagram request, DnsDatagram response)
         {
             if (!request.IsSigned)
                 return response;
