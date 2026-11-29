@@ -3332,8 +3332,7 @@ namespace DnsServerCore.Dns
                 return response;
             }
 
-            if (response.NextDatagram is not null)
-                return response; //zone transfer response
+            //multi-message XFR: still attach COOKIE/DO on the first message (Clone preserves NextDatagram)
 
             List<EDnsOption> options = new List<EDnsOption>();
 
