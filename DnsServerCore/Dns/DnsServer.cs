@@ -2177,7 +2177,8 @@ namespace DnsServerCore.Dns
         internal DnsDatagram CreateUdpTruncatedResponse(DnsDatagram request, DnsDatagram response)
         {
             IReadOnlyList<EDnsOption> options = (response.EDNS is null) || (response.EDNS.Options.Count == 0) ? null : response.EDNS.Options;
-            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, response.AuthenticData, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
+            //RFC 4035 §3.2.3: AD requires authentic Answer/Authority RRsets; a TC-only reply has neither
+            return new DnsDatagram(response.Identifier, true, response.OPCODE, response.AuthoritativeAnswer, true, response.RecursionDesired, response.RecursionAvailable, false, response.CheckingDisabled, response.RCODE, response.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options) { Tag = DnsServerResponseType.Authoritative };
         }
 
         //RFC 9250 §4.2.1: DoQ clients must set the DNS Message ID to 0

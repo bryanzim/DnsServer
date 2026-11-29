@@ -34,5 +34,21 @@ namespace DnsServerCore.Tests
             Assert.Contains(truncated.EDNS.Options, option => option.Code == EDnsOptionCode.COOKIE);
             Assert.Contains(truncated.EDNS.Options, option => option.Code == EDnsOptionCode.EXTENDED_DNS_ERROR);
         }
+
+        [Fact]
+        public void TruncatedResponseClearsAuthenticData()
+        {
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("www.example", DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 512, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+            DnsDatagram response = new DnsDatagram(1, true, DnsOpcode.StandardQuery, true, false, true, true, true, false, DnsResponseCode.NoError, request.Question, [new DnsResourceRecord("www.example", DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.91")))], null, null, 1232, EDnsHeaderFlags.DNSSEC_OK);
+
+            Assert.True(response.AuthenticData);
+
+            DnsDatagram truncated = _dns.Server.CreateUdpTruncatedResponse(request, response);
+
+            Assert.True(truncated.Truncation);
+            Assert.Empty(truncated.Answer);
+            Assert.Empty(truncated.Authority);
+            Assert.False(truncated.AuthenticData);
+        }
     }
 }
