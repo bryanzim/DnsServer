@@ -1,4 +1,4 @@
-﻿/*
+/*
 Technitium DNS Server
 Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
@@ -218,7 +218,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                 EDnsOption option = new EDnsOption(EDnsOptionCode.EXTENDED_DNS_ERROR, new EDnsExtendedDnsErrorOptionData(EDnsExtendedDnsErrorCode.Synthesized, "source=locally-served-dns-zones"));
 
                 if (response.EDNS is null)
-                    return response.CloneWithEDnsOptions(_dnsServer.UdpPayloadSize, response.RCODE, 0, EDnsHeaderFlags.None, [option]);
+                    return response.CloneWithEDns(_dnsServer.UdpPayloadSize, response.RCODE, 0, EDnsHeaderFlags.None, [option]);
 
                 List<EDnsOption> options;
 
@@ -227,7 +227,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                 else
                     options = [.. response.EDNS.Options, option];
 
-                return response.CloneWithEDnsOptions(options);
+                return response.CloneWithEDns(options);
             }
 
             if (request.Question.Count > 0)

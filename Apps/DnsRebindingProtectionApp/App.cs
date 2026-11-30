@@ -1,4 +1,4 @@
-﻿/*
+/*
 Technitium DNS Server
 Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
@@ -527,7 +527,7 @@ namespace DnsRebindingProtection
                     else
                         options = [.. newResponse.EDNS.Options, option];
 
-                    newResponse = newResponse.CloneWithEDnsOptions(options);
+                    newResponse = newResponse.CloneWithEDns(options);
                 }
 
                 return Task.FromResult(newResponse);
