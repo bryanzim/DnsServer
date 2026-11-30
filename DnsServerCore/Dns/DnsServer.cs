@@ -6079,7 +6079,8 @@ namespace DnsServerCore.Dns
                 }
 
                 //fetch failure/stale response to signal; reset stale records
-                DnsDatagram cacheRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, dnssecValidation, DnsResponseCode.NoError, [question], null, null, null, _udpPayloadSize, dnssecValidation ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, [EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(eDnsClientSubnet)]);
+                IReadOnlyList<EDnsOption> cacheEcsOptions = eDnsClientSubnet is null ? null : [EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(eDnsClientSubnet)];
+                DnsDatagram cacheRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, dnssecValidation, DnsResponseCode.NoError, [question], null, null, null, _udpPayloadSize, dnssecValidation ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, cacheEcsOptions);
                 DnsDatagram cacheResponse = QueryCache(cacheRequest, _serveStale, _serveStale);
                 if (cacheResponse is not null)
                 {
