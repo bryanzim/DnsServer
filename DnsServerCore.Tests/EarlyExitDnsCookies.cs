@@ -23,7 +23,7 @@ namespace DnsServerCore.Tests
         {
             byte[] clientCookie = [1, 2, 3, 4, 5, 6, 7, 8];
             DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("badvers-cookie.example", DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, options: [new EDnsOption(EDnsOptionCode.COOKIE, new EDnsUnknownOptionData(clientCookie))]);
-            request = request.CloneWithEDnsOptions(1232, DnsResponseCode.NoError, 1, EDnsHeaderFlags.None, request.EDNS.Options);
+            request = request.CloneWithEDns(1232, DnsResponseCode.NoError, 1, EDnsHeaderFlags.None, request.EDNS.Options);
 
             DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
 

@@ -130,8 +130,8 @@ namespace DnsServerCore.Tests
         {
             DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("badvers-pad.example", DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, options: [new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[8]))]);
 
-            //force EDNS version 1 via CloneWithEDnsOptions
-            request = request.CloneWithEDnsOptions(1232, DnsResponseCode.NoError, 1, EDnsHeaderFlags.None, [new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[8]))]);
+            //force EDNS version 1 via CloneWithEDns
+            request = request.CloneWithEDns(1232, DnsResponseCode.NoError, 1, EDnsHeaderFlags.None, [new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[8]))]);
 
             DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tls, true);
 

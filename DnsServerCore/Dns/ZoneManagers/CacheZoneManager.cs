@@ -1016,18 +1016,18 @@ namespace DnsServerCore.Dns.ZoneManagers
                                 NetworkAddress recordECS = firstRR.GetCacheRecordInfo().EDnsClientSubnet;
                                 if (recordECS is not null)
                                 {
-                                    EDnsOption[] ecsOption = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, recordECS.PrefixLength, requestECS.Address);
+                                    EDnsOption ecsOption = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, recordECS.PrefixLength, requestECS.Address);
 
                                     if ((specialOptions is null) || (specialOptions.Count == 0))
                                     {
-                                        specialOptions = ecsOption;
+                                        specialOptions = [ecsOption];
                                     }
                                     else
                                     {
                                         List<EDnsOption> newOptions = new List<EDnsOption>(specialOptions.Count + 1);
 
                                         newOptions.AddRange(specialOptions);
-                                        newOptions.Add(ecsOption[0]);
+                                        newOptions.Add(ecsOption);
 
                                         specialOptions = newOptions;
                                     }
@@ -1158,18 +1158,18 @@ namespace DnsServerCore.Dns.ZoneManagers
 
                             if (suitableECS is not null)
                             {
-                                EDnsOption[] ecsOption = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, suitableECS.PrefixLength, requestECS.Address);
+                                EDnsOption ecsOption = EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(requestECS.SourcePrefixLength, suitableECS.PrefixLength, requestECS.Address);
 
                                 if (options is null)
                                 {
-                                    options = ecsOption;
+                                    options = [ecsOption];
                                 }
                                 else
                                 {
                                     List<EDnsOption> newOptions = new List<EDnsOption>(options.Count + 1);
 
                                     newOptions.AddRange(options);
-                                    newOptions.Add(ecsOption[0]);
+                                    newOptions.Add(ecsOption);
 
                                     options = newOptions;
                                 }
