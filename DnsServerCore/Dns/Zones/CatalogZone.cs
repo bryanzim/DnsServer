@@ -100,7 +100,26 @@ namespace DnsServerCore.Dns.Zones
 
         #region catalog
 
-        public void AddMemberZone(string memberZoneName, AuthZoneType zoneType)
+        public string TryGetMemberUniqueLabel(string memberZoneName)
+        {
+            memberZoneName = memberZoneName.ToLowerInvariant();
+
+            _membersIndexLock.EnterReadLock();
+            try
+            {
+                if (!_membersIndex.TryGetValue(memberZoneName, out string memberZoneDomain))
+                    return null;
+
+                int zonesMarker = memberZoneDomain.IndexOf(".zones.", StringComparison.OrdinalIgnoreCase);
+                return zonesMarker > 0 ? memberZoneDomain.Substring(0, zonesMarker) : null;
+            }
+            finally
+            {
+                _membersIndexLock.ExitReadLock();
+            }
+        }
+
+        public void AddMemberZone(string memberZoneName, AuthZoneType zoneType, string preferredUniqueLabel = null)
         {
             memberZoneName = memberZoneName.ToLowerInvariant();
 
@@ -116,7 +135,16 @@ namespace DnsServerCore.Dns.Zones
                     }
                 }
 
-                string memberZoneDomain = GetDomainWithLabel("zones." + _name);
+                //RFC 9432 §4.3.1: prefer continuous unique label across catalogs when available
+                string memberZoneDomain = null;
+                if (!string.IsNullOrEmpty(preferredUniqueLabel))
+                {
+                    string candidate = preferredUniqueLabel.ToLowerInvariant() + ".zones." + _name;
+                    if (!_dnsServer.AuthZoneManager.NameExists(_name, candidate))
+                        memberZoneDomain = candidate;
+                }
+
+                memberZoneDomain ??= GetDomainWithLabel("zones." + _name);
                 DateTime utcNow = DateTime.UtcNow;
 
                 DnsResourceRecord ptrRecord = new DnsResourceRecord(memberZoneDomain, DnsResourceRecordType.PTR, DnsClass.IN, 0, new DnsPTRRecordData(memberZoneName));
@@ -237,7 +265,7 @@ namespace DnsServerCore.Dns.Zones
 
             IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
             if (records.Count > 0)
-                return Enum.Parse<AuthZoneType>((records[0].RDATA as DnsTXTRecordData).GetText(), true);
+                return SecondaryCatalogZone.ParseCatalogMemberZoneType((records[0].RDATA as DnsTXTRecordData).GetText());
 
             return AuthZoneType.Primary;
         }
@@ -261,19 +289,23 @@ namespace DnsServerCore.Dns.Zones
 
         public void SetGroupProperty(string memberZoneName, string groupName = null)
         {
-            //RFC 9432 §4.2: member group membership is a TXT on group.ext.<member>
-            string domain = "group.ext." + GetMemberZoneDomain(memberZoneName);
+            //RFC 9432 §4.3.2 / §4.4.2: group.<unique-label>.zones.$CATZ (Technitium also read group.ext.* for compat)
+            string memberDomain = GetMemberZoneDomain(memberZoneName);
+            string rfcDomain = "group." + memberDomain;
+            string legacyDomain = "group.ext." + memberDomain;
 
             if (string.IsNullOrEmpty(groupName))
             {
-                _dnsServer.AuthZoneManager.DeleteRecords(_name, domain, DnsResourceRecordType.TXT);
+                _dnsServer.AuthZoneManager.DeleteRecords(_name, rfcDomain, DnsResourceRecordType.TXT);
+                _dnsServer.AuthZoneManager.DeleteRecords(_name, legacyDomain, DnsResourceRecordType.TXT);
             }
             else
             {
-                DnsResourceRecord record = new DnsResourceRecord(domain, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData(groupName.ToLowerInvariant()));
+                DnsResourceRecord record = new DnsResourceRecord(rfcDomain, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData(groupName.ToLowerInvariant()));
                 record.GetAuthGenericRecordInfo().LastModified = DateTime.UtcNow;
 
                 _dnsServer.AuthZoneManager.SetRecord(_name, record);
+                _dnsServer.AuthZoneManager.DeleteRecords(_name, legacyDomain, DnsResourceRecordType.TXT);
             }
         }
 

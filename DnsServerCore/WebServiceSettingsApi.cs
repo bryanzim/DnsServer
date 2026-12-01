@@ -322,6 +322,8 @@ namespace DnsServerCore
                 jsonWriter.WriteBoolean("randomizeName", _dnsWebService._dnsServer.RandomizeName);
                 jsonWriter.WriteBoolean("qnameMinimization", _dnsWebService._dnsServer.QnameMinimization);
                 jsonWriter.WriteBoolean("locallyServedDnsZones", _dnsWebService._dnsServer.LocallyServedDnsZones);
+                jsonWriter.WriteBoolean("allowPrivateNameServers", _dnsWebService._dnsServer.AllowPrivateNameServers);
+                jsonWriter.WriteBoolean("allowInsecureDohUpstreams", _dnsWebService._dnsServer.AllowInsecureDohUpstreams);
 
                 jsonWriter.WriteNumber("resolverRetries", _dnsWebService._dnsServer.ResolverRetries);
                 jsonWriter.WriteNumber("resolverTimeout", _dnsWebService._dnsServer.ResolverTimeout);
@@ -496,10 +498,11 @@ namespace DnsServerCore
                     storedSecret = existing.SharedSecret;
 
                 string selectedSecret = SelectTsigSharedSecret(sharedSecret, storedSecret);
+                bool allowLegacyAlgorithms = DnsServer.IsLegacyTsigAlgorithmName(algorithmName);
                 if (selectedSecret is null)
-                    return new TsigKey(keyName, algorithmName);
+                    return new TsigKey(keyName, algorithmName, allowLegacyAlgorithms);
 
-                return new TsigKey(keyName, selectedSecret, algorithmName);
+                return new TsigKey(keyName, selectedSecret, algorithmName, allowLegacyAlgorithms);
             }
 
             #endregion
@@ -869,6 +872,7 @@ namespace DnsServerCore
                 _ = request.TryGetQueryOrForm("randomizeName", bool.Parse, out bool _);
                 _ = request.TryGetQueryOrForm("qnameMinimization", bool.Parse, out bool _);
                 _ = request.TryGetQueryOrForm("locallyServedDnsZones", bool.Parse, out bool _);
+                _ = request.TryGetQueryOrForm("allowPrivateNameServers", bool.Parse, out bool _);
 
                 if (request.TryGetQueryOrForm("resolverRetries", int.Parse, out int resolverRetries) && ((resolverRetries < 1) || (resolverRetries > 10)))
                     throw new ArgumentOutOfRangeException(nameof(DnsServer.ResolverRetries), "Valid range is from 1 to 10.");
@@ -979,7 +983,11 @@ namespace DnsServerCore
                     }
                 }
 
-                if (request.TryQueryOrFormArray("forwarders", NameServerAddress.Parse, out NameServerAddress[] forwarders) && (forwarders.Length > 0))
+                bool validateAllowInsecureDoh = request.TryGetQueryOrForm("allowInsecureDohUpstreams", bool.Parse, out bool validateAllowInsecureDohUpstreams)
+                    ? validateAllowInsecureDohUpstreams
+                    : _dnsWebService._dnsServer.AllowInsecureDohUpstreams;
+
+                if (request.TryQueryOrFormArray("forwarders", delegate (string value) { return NameServerAddress.Parse(value, validateAllowInsecureDoh); }, out NameServerAddress[] forwarders) && (forwarders.Length > 0))
                 {
                     DnsTransportProtocol forwarderProtocol = request.GetQueryOrFormEnum("forwarderProtocol", DnsTransportProtocol.Udp);
 
@@ -1965,6 +1973,20 @@ namespace DnsServerCore
                             clusterParameters.Add("locallyServedDnsZones", locallyServedDnsZones.ToString());
                         }
 
+                        if (request.TryGetQueryOrForm("allowPrivateNameServers", bool.Parse, out bool allowPrivateNameServers))
+                        {
+                            _dnsWebService._dnsServer.AllowPrivateNameServers = allowPrivateNameServers;
+
+                            clusterParameters.Add("allowPrivateNameServers", allowPrivateNameServers.ToString());
+                        }
+
+                        if (request.TryGetQueryOrForm("allowInsecureDohUpstreams", bool.Parse, out bool allowInsecureDohUpstreams))
+                        {
+                            _dnsWebService._dnsServer.AllowInsecureDohUpstreams = allowInsecureDohUpstreams;
+
+                            clusterParameters.Add("allowInsecureDohUpstreams", allowInsecureDohUpstreams.ToString());
+                        }
+
                         if (request.TryGetQueryOrForm("resolverRetries", int.Parse, out int resolverRetries))
                         {
                             _dnsWebService._dnsServer.ResolverRetries = resolverRetries;
@@ -2187,7 +2209,7 @@ namespace DnsServerCore
                             clusterParameters.Add("proxyType", proxyType.ToString());
                         }
 
-                        if (request.TryQueryOrFormArray("forwarders", NameServerAddress.Parse, out NameServerAddress[] forwarders))
+                        if (request.TryQueryOrFormArray("forwarders", delegate (string value) { return NameServerAddress.Parse(value, _dnsWebService._dnsServer.AllowInsecureDohUpstreams); }, out NameServerAddress[] forwarders))
                         {
                             if (forwarders.Length == 0)
                             {

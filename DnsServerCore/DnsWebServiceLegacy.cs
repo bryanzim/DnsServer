@@ -562,7 +562,10 @@ namespace DnsServerCore
                         string sharedSecret = bR.BaseStream.ReadShortString();
                         TsigAlgorithm algorithm = (TsigAlgorithm)bR.ReadByte();
 
-                        tsigKeys.Add(keyName, new TsigKey(keyName, sharedSecret, algorithm));
+                        if (DnsServer.TryCreateConfiguredTsigKey(keyName, sharedSecret, algorithm, out TsigKey key, out Exception error))
+                            tsigKeys.Add(keyName, key);
+                        else
+                            _dnsServer.LogManager.Write("DNS Server skipped loading legacy TSIG key '" + keyName + "': " + error.Message);
                     }
 
                     _dnsServer.TsigKeys = tsigKeys;
@@ -725,17 +728,26 @@ namespace DnsServerCore
                     int count = bR.ReadByte();
                     if (count > 0)
                     {
-                        NameServerAddress[] forwarders = new NameServerAddress[count];
+                        List<NameServerAddress> forwarders = new List<NameServerAddress>(count);
 
                         for (int i = 0; i < count; i++)
                         {
-                            forwarders[i] = new NameServerAddress(bR);
+                            try
+                            {
+                                NameServerAddress forwarder = new NameServerAddress(bR, allowInsecureHttp: true);
 
-                            if (forwarders[i].Protocol == DnsTransportProtocol.HttpsJson)
-                                forwarders[i] = forwarders[i].Clone(DnsTransportProtocol.Https);
+                                if (forwarder.Protocol == DnsTransportProtocol.HttpsJson)
+                                    forwarder = forwarder.Clone(DnsTransportProtocol.Https);
+
+                                forwarders.Add(forwarder);
+                            }
+                            catch (ArgumentException)
+                            {
+                                //skip unreadable cleartext DoH / invalid forwarder; Forwarders setter applies policy
+                            }
                         }
 
-                        _dnsServer.Forwarders = forwarders;
+                        _dnsServer.Forwarders = forwarders.Count > 0 ? forwarders : null;
                     }
                     else
                     {
@@ -1061,16 +1073,25 @@ namespace DnsServerCore
                 int count = bR.ReadByte();
                 if (count > 0)
                 {
-                    NameServerAddress[] forwarders = new NameServerAddress[count];
+                    List<NameServerAddress> forwarders = new List<NameServerAddress>(count);
 
                     for (int i = 0; i < count; i++)
                     {
-                        forwarders[i] = new NameServerAddress(bR);
-                        if (forwarders[i].Protocol == DnsTransportProtocol.HttpsJson)
-                            forwarders[i] = forwarders[i].Clone(DnsTransportProtocol.Https);
+                        try
+                        {
+                            NameServerAddress forwarder = new NameServerAddress(bR, allowInsecureHttp: true);
+                            if (forwarder.Protocol == DnsTransportProtocol.HttpsJson)
+                                forwarder = forwarder.Clone(DnsTransportProtocol.Https);
+
+                            forwarders.Add(forwarder);
+                        }
+                        catch (ArgumentException)
+                        {
+                            //skip unreadable cleartext DoH / invalid forwarder; Forwarders setter applies policy
+                        }
                     }
 
-                    _dnsServer.Forwarders = forwarders;
+                    _dnsServer.Forwarders = forwarders.Count > 0 ? forwarders : null;
                 }
                 else
                 {
@@ -1324,7 +1345,10 @@ namespace DnsServerCore
                     string sharedSecret = bR.BaseStream.ReadShortString();
                     TsigAlgorithm algorithm = (TsigAlgorithm)bR.ReadByte();
 
-                    tsigKeys.Add(keyName, new TsigKey(keyName, sharedSecret, algorithm));
+                    if (DnsServer.TryCreateConfiguredTsigKey(keyName, sharedSecret, algorithm, out TsigKey key, out Exception error))
+                        tsigKeys.Add(keyName, key);
+                    else
+                        _dnsServer.LogManager.Write("DNS Server skipped loading legacy TSIG key '" + keyName + "': " + error.Message);
                 }
 
                 _dnsServer.TsigKeys = tsigKeys;
@@ -1339,7 +1363,10 @@ namespace DnsServerCore
                     string keyName = bR.BaseStream.ReadShortString();
                     string sharedSecret = bR.BaseStream.ReadShortString();
 
-                    tsigKeys.Add(keyName, new TsigKey(keyName, sharedSecret, TsigAlgorithm.HMAC_SHA256));
+                    if (DnsServer.TryCreateConfiguredTsigKey(keyName, sharedSecret, TsigAlgorithm.HMAC_SHA256, out TsigKey key, out Exception error))
+                        tsigKeys.Add(keyName, key);
+                    else
+                        _dnsServer.LogManager.Write("DNS Server skipped loading legacy TSIG key '" + keyName + "': " + error.Message);
                 }
 
                 _dnsServer.TsigKeys = tsigKeys;

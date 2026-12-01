@@ -129,6 +129,9 @@ namespace DnsServerCore.Dns.Applications
         public ushort UdpPayloadSize
         { get { return _dnsServer.UdpPayloadSize; } }
 
+        public bool AllowInsecureDohUpstreams
+        { get { return _dnsServer.AllowInsecureDohUpstreams; } }
+
         #endregion
     }
 }

@@ -649,6 +649,9 @@ namespace DnsServerCore
             {
                 if (authConfig)
                 {
+                    //flush LazySave TOTP floors / auth mutations so cluster transfer does not ship a stale on-disk file
+                    _authManager.SaveConfigFile(true);
+
                     string authConfigFile = Path.Combine(_configFolder, "auth.config");
 
                     if (File.Exists(authConfigFile) && (File.GetLastWriteTimeUtc(authConfigFile) > ifModifiedSince))

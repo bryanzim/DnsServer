@@ -128,5 +128,10 @@ namespace DnsServerCore.ApplicationCommon
         /// Returns the UDP payload size configured in the settings.
         /// </summary>
         public ushort UdpPayloadSize { get; }
+
+        /// <summary>
+        /// When true, cleartext <c>http://</c> DNS-over-HTTPS upstreams are permitted. Default is false.
+        /// </summary>
+        bool AllowInsecureDohUpstreams { get; }
     }
 }

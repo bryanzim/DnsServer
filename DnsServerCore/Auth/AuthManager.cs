@@ -49,6 +49,7 @@ namespace DnsServerCore.Auth
 
         readonly ConcurrentDictionary<IPAddress, DateTime> _blockedNetworks = new ConcurrentDictionary<IPAddress, DateTime>(1, 10);
         const int BLOCK_NETWORK_INTERVAL = 5 * 60 * 1000;
+        readonly Lock _loginAttemptLock = new Lock(); //serialize attempt accounting vs block checks
 
         readonly DnsWebService _dnsWebService;
         readonly string _configFolder;
@@ -109,6 +110,14 @@ namespace DnsServerCore.Auth
                         catch (Exception ex)
                         {
                             _log.Write(ex);
+
+                            //keep _pendingSave and re-arm so a transient IO failure cannot stick forever
+                            try
+                            {
+                                _saveTimer.Change(SAVE_TIMER_INITIAL_INTERVAL, Timeout.Infinite);
+                            }
+                            catch (ObjectDisposedException)
+                            { }
                         }
                     }
                 }
@@ -510,6 +519,12 @@ namespace DnsServerCore.Auth
             lock (_saveLock)
             {
                 _pendingLazySave = true;
+
+                if (_pendingSave)
+                    return;
+
+                _pendingSave = true;
+                _saveTimer.Change(SAVE_TIMER_INITIAL_INTERVAL, Timeout.Infinite);
             }
         }
 
@@ -741,6 +756,16 @@ namespace DnsServerCore.Auth
 
                 default:
                     throw new InvalidDataException("DNS Server auth config version not supported.");
+            }
+
+            if (isConfigTransfer)
+            {
+                //keep the higher TOTP replay floor across nodes so a just-used OTP cannot be reused after sync
+                foreach (KeyValuePair<string, User> userEntry in users)
+                {
+                    if (_users.TryGetValue(userEntry.Key, out User existingUser))
+                        userEntry.Value.SetTotpLastAcceptedStep(existingUser.TotpLastAcceptedStep);
+                }
             }
 
             _groups = groups;
@@ -993,8 +1018,11 @@ namespace DnsServerCore.Auth
         {
             IPAddress network = GetClientNetwork(remoteAddress);
 
-            if (IsNetworkBlocked(network))
-                throw new DnsWebServiceException("Max limit of " + MAX_LOGIN_ATTEMPTS + " attempts exceeded. Access blocked for " + (BLOCK_NETWORK_INTERVAL / 1000) + " seconds.");
+            lock (_loginAttemptLock)
+            {
+                if (IsNetworkBlocked(network))
+                    throw new DnsWebServiceException("Max limit of " + MAX_LOGIN_ATTEMPTS + " attempts exceeded. Access blocked for " + (BLOCK_NETWORK_INTERVAL / 1000) + " seconds.");
+            }
 
             User user = GetUser(username);
 
@@ -1152,10 +1180,10 @@ namespace DnsServerCore.Auth
                 if (string.IsNullOrEmpty(totp))
                     throw new TwoFactorAuthRequiredWebServiceException("A time-based one-time password (TOTP) is required for user: " + username);
 
-                Authenticator authenticator = new Authenticator(user.TOTPKeyUri);
-
-                if (!authenticator.IsTOTPValid(totp))
+                if (!user.TryAcceptTotp(totp, out _))
                     await ThrowAuthFailedExceptionAsync("Invalid time-based one-time password (TOTP) was attempted for user: " + username);
+
+                LazySaveConfigFile(); //persist RFC 6238 replay floor across restarts
             }
 
             if (user.Disabled)
@@ -1175,10 +1203,13 @@ namespace DnsServerCore.Auth
 
             async Task ThrowAuthFailedExceptionAsync(string message = null, Exception innerException = null)
             {
-                MarkFailedLoginAttempt(network);
+                lock (_loginAttemptLock)
+                {
+                    MarkFailedLoginAttempt(network);
 
-                if (HasLoginAttemptExceedLimit(network, MAX_LOGIN_ATTEMPTS))
-                    BlockNetwork(network, BLOCK_NETWORK_INTERVAL);
+                    if (HasLoginAttemptExceedLimit(network, MAX_LOGIN_ATTEMPTS))
+                        BlockNetwork(network, BLOCK_NETWORK_INTERVAL);
+                }
 
                 await Task.Delay(1000);
 

@@ -186,12 +186,15 @@ namespace DnsServerCore
                     DnsCache dnsCache = new DnsCache();
                     dnsCache.MinimumRecordTtl = 0;
                     dnsCache.MaximumRecordTtl = 7 * 24 * 60 * 60;
+                    dnsCache.AllowPrivateGlue = _dnsWebService._dnsServer.AllowPrivateNameServers;
+
+                    DnsClient.ResolverContext resolverContext = _dnsWebService._dnsServer.CreateResolverContext();
 
                     try
                     {
                         dnsResponse = await TechnitiumLibrary.TaskExtensions.TimeoutAsync(async delegate (CancellationToken cancellationToken1)
                         {
-                            return await DnsClient.RecursiveResolveAsync(question, dnsCache, proxy, ipv6Mode, udpPayloadSize, randomizeName, qnameMinimization, dnssecValidation, eDnsClientSubnet, RETRIES, TIMEOUT, rawResponses: rawResponses, cancellationToken: cancellationToken1);
+                            return await DnsClient.RecursiveResolveAsync(question, dnsCache, proxy, ipv6Mode, udpPayloadSize, randomizeName, qnameMinimization, dnssecValidation, eDnsClientSubnet, RETRIES, TIMEOUT, rawResponses: rawResponses, context: resolverContext, cancellationToken: cancellationToken1);
                         }, DnsServer.RECURSIVE_RESOLUTION_TIMEOUT);
                     }
                     catch (DnsClientResponseDnssecValidationException ex)
@@ -216,6 +219,7 @@ namespace DnsServerCore
                     dnsClient.UdpPayloadSize = udpPayloadSize;
                     dnsClient.DnssecValidation = dnssecValidation;
                     dnsClient.EDnsClientSubnet = eDnsClientSubnet;
+                    dnsClient.AllowPrivateNameServers = _dnsWebService._dnsServer.AllowPrivateNameServers;
 
                     try
                     {
@@ -267,13 +271,13 @@ namespace DnsServerCore
                     }
                     else
                     {
-                        nameServer = NameServerAddress.Parse(server);
+                        nameServer = NameServerAddress.Parse(server, _dnsWebService._dnsServer.AllowInsecureDohUpstreams);
 
                         if (nameServer.Protocol != protocol)
                             nameServer = nameServer.Clone(protocol);
 
                         if (nameServer.IsIPEndPointStale)
-                            await nameServer.ResolveIPAddressAsync(_dnsWebService._dnsServer, _dnsWebService._dnsServer.IPv6Mode);
+                            await nameServer.ResolveIPAddressAsync(_dnsWebService._dnsServer, _dnsWebService._dnsServer.IPv6Mode, allowPrivateNameServers: _dnsWebService._dnsServer.AllowPrivateNameServers);
 
                         if ((nameServer.DomainEndPoint is null) && ((protocol == DnsTransportProtocol.Udp) || (protocol == DnsTransportProtocol.Tcp)))
                         {
@@ -296,6 +300,7 @@ namespace DnsServerCore
                     dnsClient.UdpPayloadSize = udpPayloadSize;
                     dnsClient.DnssecValidation = dnssecValidation;
                     dnsClient.EDnsClientSubnet = eDnsClientSubnet;
+                    dnsClient.AllowPrivateNameServers = _dnsWebService._dnsServer.AllowPrivateNameServers;
 
                     //convert IP address to reverse domain so that zone import does not create a zone named after the IP address literal
                     if ((type == DnsResourceRecordType.PTR) && IPAddress.TryParse(domain, out IPAddress ptrIp))

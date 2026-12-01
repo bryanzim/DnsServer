@@ -239,6 +239,8 @@ namespace DnsServerCore.Dns
         bool _randomizeName;
         bool _qnameMinimization = true;
         bool _locallyServedDnsZones = true;
+        bool _allowPrivateNameServers = true;
+        bool _allowInsecureDohUpstreams;
 
         int _resolverRetries = 2;
         int _resolverTimeout = 1500;
@@ -340,6 +342,7 @@ namespace DnsServerCore.Dns
             _blockedZoneManager = new BlockedZoneManager(this);
             _blockListZoneManager = new BlockListZoneManager(this);
             _cacheZoneManager = new CacheZoneManager(this);
+            _cacheZoneManager.AllowPrivateGlue = _allowPrivateNameServers;
             _dnsApplicationManager = new DnsApplicationManager(this);
 
             _dnsCache = new ResolverDnsCache(this, false);
@@ -563,6 +566,10 @@ namespace DnsServerCore.Dns
                 {
                     DnsTransportProtocol forwarderProtocol;
 
+                    string strAllowInsecureDohUpstreams = Environment.GetEnvironmentVariable("DNS_SERVER_ALLOW_INSECURE_DOH_UPSTREAMS");
+                    if (!string.IsNullOrEmpty(strAllowInsecureDohUpstreams))
+                        _allowInsecureDohUpstreams = bool.Parse(strAllowInsecureDohUpstreams);
+
                     string strForwarderProtocol = Environment.GetEnvironmentVariable("DNS_SERVER_FORWARDER_PROTOCOL");
                     if (string.IsNullOrEmpty(strForwarderProtocol))
                     {
@@ -575,15 +582,27 @@ namespace DnsServerCore.Dns
                             forwarderProtocol = DnsTransportProtocol.Https;
                     }
 
-                    Forwarders = strForwarders.Split(delegate (string value)
+                    List<NameServerAddress> envForwarders = new List<NameServerAddress>();
+
+                    foreach (string value in strForwarders.Split(commaSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                     {
-                        NameServerAddress forwarder = NameServerAddress.Parse(value);
+                        try
+                        {
+                            NameServerAddress forwarder = NameServerAddress.Parse(value, allowInsecureHttp: true);
 
-                        if (forwarder.Protocol != forwarderProtocol)
-                            forwarder = forwarder.Clone(forwarderProtocol);
+                            if (forwarder.Protocol != forwarderProtocol)
+                                forwarder = forwarder.Clone(forwarderProtocol);
 
-                        return forwarder;
-                    }, ',');
+                            if (TryApplyInsecureDohPolicy(forwarder, _allowInsecureDohUpstreams, out NameServerAddress policyForwarder))
+                                envForwarders.Add(policyForwarder);
+                        }
+                        catch (ArgumentException)
+                        {
+                            //skip unreadable/rejected cleartext DoH forwarder like config load
+                        }
+                    }
+
+                    Forwarders = envForwarders.Count > 0 ? envForwarders : null;
                 }
 
                 //logging
@@ -665,7 +684,7 @@ namespace DnsServerCore.Dns
             BinaryReader bR = new BinaryReader(s);
 
             int version = bR.ReadByte();
-            if ((version < 1) || (version > 7))
+            if ((version < 1) || (version > 9))
                 throw new InvalidDataException("DNS Server config version not supported.");
 
             //general
@@ -1031,7 +1050,10 @@ namespace DnsServerCore.Dns
                     string sharedSecret = s.ReadShortString();
                     TsigAlgorithm algorithm = (TsigAlgorithm)bR.ReadByte();
 
-                    tsigKeys.Add(keyName, new TsigKey(keyName, sharedSecret, algorithm));
+                    if (TryCreateConfiguredTsigKey(keyName, sharedSecret, algorithm, out TsigKey key, out Exception error))
+                        tsigKeys.Add(keyName, key);
+                    else
+                        _log.Write("DNS Server skipped loading TSIG key '" + keyName + "': " + error.Message);
                 }
 
                 _tsigKeys = tsigKeys;
@@ -1048,6 +1070,32 @@ namespace DnsServerCore.Dns
                 _locallyServedDnsZones = bR.ReadBoolean();
             else
                 _locallyServedDnsZones = true;
+
+            if (version >= 8)
+            {
+                bool allowPrivateNameServers = bR.ReadBoolean();
+                if (!isConfigTransfer)
+                {
+                    _allowPrivateNameServers = allowPrivateNameServers;
+                    _cacheZoneManager.AllowPrivateGlue = allowPrivateNameServers;
+                }
+            }
+            else if (!isConfigTransfer)
+            {
+                _allowPrivateNameServers = true;
+                _cacheZoneManager.AllowPrivateGlue = true;
+            }
+
+            if (version >= 9)
+            {
+                bool allowInsecureDohUpstreams = bR.ReadBoolean();
+                if (!isConfigTransfer)
+                    _allowInsecureDohUpstreams = allowInsecureDohUpstreams;
+            }
+            else if (!isConfigTransfer)
+            {
+                _allowInsecureDohUpstreams = false;
+            }
 
             _resolverRetries = bR.ReadInt32();
             _resolverTimeout = bR.ReadInt32();
@@ -1204,15 +1252,28 @@ namespace DnsServerCore.Dns
                 {
                     NameServerAddress[] forwarders = new NameServerAddress[count];
 
+                    List<NameServerAddress> normalizedForwarders = new List<NameServerAddress>(count);
+
                     for (int i = 0; i < count; i++)
                     {
-                        forwarders[i] = new NameServerAddress(bR);
+                        //allowInsecureHttp:true so pre-v4 http:// DoH can deserialize; policy soft-skip decides keep/drop
+                        try
+                        {
+                            NameServerAddress forwarder = new NameServerAddress(bR, allowInsecureHttp: true);
 
-                        if (forwarders[i].Protocol == DnsTransportProtocol.HttpsJson)
-                            forwarders[i] = forwarders[i].Clone(DnsTransportProtocol.Https);
+                            if (forwarder.Protocol == DnsTransportProtocol.HttpsJson)
+                                forwarder = forwarder.Clone(DnsTransportProtocol.Https);
+
+                            if (TryApplyInsecureDohPolicy(forwarder, _allowInsecureDohUpstreams, out NameServerAddress policyForwarder))
+                                normalizedForwarders.Add(policyForwarder);
+                        }
+                        catch (ArgumentException)
+                        {
+                            //skip unreadable/rejected forwarder entry
+                        }
                     }
 
-                    _forwarders = forwarders;
+                    _forwarders = normalizedForwarders.Count > 0 ? normalizedForwarders : null;
                 }
                 else
                 {
@@ -1258,7 +1319,7 @@ namespace DnsServerCore.Dns
             BinaryWriter bW = new BinaryWriter(s);
 
             bW.Write(Encoding.ASCII.GetBytes("DC")); //format
-            bW.Write((byte)7); //version
+            bW.Write((byte)9); //version
 
             //general
             s.WriteShortString(_serverDomain);
@@ -1443,6 +1504,8 @@ namespace DnsServerCore.Dns
             bW.Write(_randomizeName);
             bW.Write(_qnameMinimization);
             bW.Write(_locallyServedDnsZones);
+            bW.Write(_allowPrivateNameServers);
+            bW.Write(_allowInsecureDohUpstreams);
 
             bW.Write(_resolverRetries);
             bW.Write(_resolverTimeout);
@@ -2648,21 +2711,34 @@ namespace DnsServerCore.Dns
                     return; //drop request
                 }
 
-                //send response
-                await TechnitiumLibrary.TaskExtensions.TimeoutAsync(async delegate (CancellationToken cancellationToken1)
+                //only a real multi-message XFR needs the long MaxDuration send budget; REFUSED/small AXFR replies stay on the normal TCP timeout
+                int sendTimeout = ((response.NextDatagram is not null) && response.IsZoneTransfer)
+                    ? (int)Math.Min(int.MaxValue, TechnitiumLibrary.Net.Dns.DnsZoneTransferLimits.Default.MaxDuration.TotalMilliseconds)
+                    : _tcpSendTimeout;
+
+                await writeSemaphore.WaitAsync();
+                try
                 {
-                    await writeSemaphore.WaitAsync(cancellationToken1);
-                    try
+                    await TechnitiumLibrary.TaskExtensions.TimeoutAsync(async delegate (CancellationToken cancellationToken1)
                     {
-                        //send dns datagram
-                        await response.WriteToTcpAsync(stream, writeBuffer, cancellationToken1);
+                        if (request.IsSigned && !response.IsSigned && response.IsZoneTransfer && (response.NextDatagram is not null))
+                            await response.WriteToTcpSignedAsync(stream, writeBuffer, request, _tsigKeys, cancellationToken1);
+                        else
+                            await response.WriteToTcpAsync(stream, writeBuffer, cancellationToken1);
+
                         await stream.FlushAsync(cancellationToken1);
-                    }
-                    finally
-                    {
-                        writeSemaphore.Release();
-                    }
-                }, _tcpSendTimeout);
+                    }, sendTimeout);
+                }
+                catch (TimeoutException)
+                {
+                    //partial length-prefix must not be reused for later pipelined replies
+                    await stream.DisposeAsync();
+                    throw;
+                }
+                finally
+                {
+                    writeSemaphore.Release();
+                }
 
                 _queryLog?.Write(logEP, protocol, request, response);
                 _statsManager.QueueUpdate(request, remoteEP, protocol, response, false);
@@ -2822,8 +2898,27 @@ namespace DnsServerCore.Dns
                     return; //drop request
                 }
 
-                //send response
-                await response.WriteToTcpAsync(quicStream, sharedBuffer);
+                //only a real multi-message XFR needs the long MaxDuration send budget; small replies stay on the normal TCP timeout
+                int sendTimeout = ((response.NextDatagram is not null) && response.IsZoneTransfer)
+                    ? (int)Math.Min(int.MaxValue, TechnitiumLibrary.Net.Dns.DnsZoneTransferLimits.Default.MaxDuration.TotalMilliseconds)
+                    : _tcpSendTimeout;
+
+                try
+                {
+                    await TechnitiumLibrary.TaskExtensions.TimeoutAsync(async delegate (CancellationToken cancellationToken1)
+                    {
+                        //send response — multi-message TSIG XFR signs each message at send time
+                        if (request.IsSigned && !response.IsSigned && response.IsZoneTransfer && (response.NextDatagram is not null))
+                            await response.WriteToTcpSignedAsync(quicStream, sharedBuffer, request, _tsigKeys, cancellationToken1);
+                        else
+                            await response.WriteToTcpAsync(quicStream, sharedBuffer, cancellationToken1);
+                    }, sendTimeout);
+                }
+                catch (TimeoutException)
+                {
+                    quicStream.Abort(QuicAbortDirection.Both, (long)DnsOverQuicErrorCodes.DOQ_UNSPECIFIED_ERROR);
+                    throw;
+                }
 
                 _queryLog?.Write(remoteEP, DnsTransportProtocol.Quic, request, response);
                 _statsManager.QueueUpdate(request, remoteEP, DnsTransportProtocol.Quic, response, false);
@@ -3069,7 +3164,8 @@ namespace DnsServerCore.Dns
                                 return;
                             }
 
-                            dnsRequest.SetMetadata(new NameServerAddress(new Uri(context.Request.GetDisplayUrl()), context.GetLocalIpAddress()));
+                            //inbound listener metadata (not an upstream); allow cleartext when the request itself is http
+                            dnsRequest.SetMetadata(new NameServerAddress(new Uri(context.Request.GetDisplayUrl()), context.GetLocalIpAddress(), allowInsecureHttp: !request.IsHttps));
                         }
 
                         break;
@@ -3106,7 +3202,8 @@ namespace DnsServerCore.Dns
                                 return;
                             }
 
-                            dnsRequest.SetMetadata(new NameServerAddress(new Uri(context.Request.GetDisplayUrl()), context.GetLocalIpAddress()));
+                            //inbound listener metadata (not an upstream); allow cleartext when the request itself is http
+                            dnsRequest.SetMetadata(new NameServerAddress(new Uri(context.Request.GetDisplayUrl()), context.GetLocalIpAddress(), allowInsecureHttp: !request.IsHttps));
                         }
 
                         break;
@@ -3274,7 +3371,7 @@ namespace DnsServerCore.Dns
 
             if (request.IsSigned)
             {
-                if (!request.VerifySignedRequest(_tsigKeys, out DnsDatagram unsignedRequest, out DnsDatagram errorResponse))
+                if (!request.VerifySignedRequest(_tsigKeys, out DnsDatagram unsignedRequest, out DnsDatagram errorResponse, out string verifiedKeyName))
                 {
                     _log.Write(remoteEP, protocol, "DNS Server received a request that failed TSIG signature verification (RCODE: " + errorResponse.RCODE + "; TSIG Error: " + errorResponse.TsigError + ")");
 
@@ -3283,7 +3380,7 @@ namespace DnsServerCore.Dns
                     return errorResponse;
                 }
 
-                DnsDatagram unsignedResponse = await ProcessQueryAsync(unsignedRequest, remoteEP, protocol, isRecursionAllowed, false, _clientTimeout, request.TsigKeyName);
+                DnsDatagram unsignedResponse = await ProcessQueryAsync(unsignedRequest, remoteEP, protocol, isRecursionAllowed, false, _clientTimeout, verifiedKeyName);
                 if (unsignedResponse is null)
                     return null;
 
@@ -3297,6 +3394,11 @@ namespace DnsServerCore.Dns
                     tsigTrailer = MeasureTsigResponseTrailerLength(unsignedResponse, request, _tsigKeys);
 
                 unsignedResponse = MaybeApplyEdnsResponsePadding(request, unsignedResponse, protocol, tsigTrailer);
+
+                //multi-message XFR: defer TSIG to the stream writer so each Time Signed is fresh at send (RFC 8945 / MaxTsigFudge)
+                if ((unsignedResponse.NextDatagram is not null) && unsignedResponse.IsZoneTransfer)
+                    return unsignedResponse;
+
                 return unsignedResponse.SignResponse(request, _tsigKeys);
             }
 
@@ -3431,12 +3533,16 @@ namespace DnsServerCore.Dns
                         switch (question.Type)
                         {
                             case DnsResourceRecordType.AXFR:
-                                if (protocol == DnsTransportProtocol.Udp)
+                                //UDP/UdpProxy cannot stream AXFR; DoH WriteTo emits only the first message of a split chain
+                                if ((protocol == DnsTransportProtocol.Udp) || (protocol == DnsTransportProtocol.UdpProxy) || (protocol == DnsTransportProtocol.Https) || (protocol == DnsTransportProtocol.HttpsJson))
                                     return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
 
                                 return await ProcessZoneTransferQueryAsync(request, remoteEP, protocol, tsigAuthenticatedKeyName);
 
                             case DnsResourceRecordType.IXFR:
+                                if ((protocol == DnsTransportProtocol.Https) || (protocol == DnsTransportProtocol.HttpsJson))
+                                    return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question, null, null, null, request.EDNS is null ? ushort.MinValue : _udpPayloadSize, request.DnssecOk ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None) { Tag = DnsServerResponseType.Authoritative };
+
                                 return await ProcessZoneTransferQueryAsync(request, remoteEP, protocol, tsigAuthenticatedKeyName);
 
                             case DnsResourceRecordType.FWD:
@@ -3484,7 +3590,7 @@ namespace DnsServerCore.Dns
                     }
 
                 case DnsOpcode.Notify:
-                    return await ProcessNotifyQueryAsync(request, remoteEP, protocol);
+                    return await ProcessNotifyQueryAsync(request, remoteEP, protocol, tsigAuthenticatedKeyName);
 
                 case DnsOpcode.Update:
                     try
@@ -3548,7 +3654,7 @@ namespace DnsServerCore.Dns
             }
         }
 
-        private async Task<DnsDatagram> ProcessNotifyQueryAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol)
+        private async Task<DnsDatagram> ProcessNotifyQueryAsync(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, string tsigAuthenticatedKeyName)
         {
             if ((request.Question.Count != 1) || (request.Question[0].Type != DnsResourceRecordType.SOA))
                 return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.FormatError, request.Question) { Tag = DnsServerResponseType.Authoritative };
@@ -3556,6 +3662,8 @@ namespace DnsServerCore.Dns
             AuthZoneInfo zoneInfo = _authZoneManager.GetAuthZoneInfo(request.Question[0].Name);
             if ((zoneInfo is null) || ((zoneInfo.Type != AuthZoneType.Secondary) && (zoneInfo.Type != AuthZoneType.SecondaryForwarder) && (zoneInfo.Type != AuthZoneType.SecondaryCatalog)) || zoneInfo.Disabled)
                 return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
+
+            SecondaryCatalogZone secondaryCatalogZone = zoneInfo.ApexZone.SecondaryCatalogZone;
 
             async Task<bool> RemoteVerifiedAsync(IPAddress remoteAddress)
             {
@@ -3569,8 +3677,6 @@ namespace DnsServerCore.Dns
                 }
 
                 IReadOnlyList<NameServerAddress> primaryNameServerAddresses;
-
-                SecondaryCatalogZone secondaryCatalogZone = zoneInfo.ApexZone.SecondaryCatalogZone;
 
                 if ((secondaryCatalogZone is not null) && !zoneInfo.OverrideCatalogPrimaryNameServers)
                     primaryNameServerAddresses = await zoneInfo.ApexZone.GetResolvedNameServerAddressesAsync(secondaryCatalogZone.PrimaryNameServerAddresses);
@@ -3593,13 +3699,37 @@ namespace DnsServerCore.Dns
                 return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
             }
 
+            string expectedNotifyTsigKeyName;
+            if ((secondaryCatalogZone is not null) && !zoneInfo.OverrideCatalogPrimaryNameServers)
+                expectedNotifyTsigKeyName = secondaryCatalogZone.PrimaryZoneTransferTsigKeyName;
+            else
+                expectedNotifyTsigKeyName = zoneInfo.PrimaryZoneTransferTsigKeyName;
+
+            if (!string.IsNullOrEmpty(expectedNotifyTsigKeyName))
+            {
+                expectedNotifyTsigKeyName = SecondaryZone.NormalizeZoneTransferTsigKeyName(expectedNotifyTsigKeyName);
+                string actualNotifyTsigKeyName = string.IsNullOrEmpty(tsigAuthenticatedKeyName) ? null : SecondaryZone.NormalizeZoneTransferTsigKeyName(tsigAuthenticatedKeyName);
+
+                if (string.IsNullOrEmpty(actualNotifyTsigKeyName) || !expectedNotifyTsigKeyName.Equals(actualNotifyTsigKeyName, StringComparison.Ordinal))
+                {
+                    _log.Write(remoteEP, protocol, "DNS Server refused a NOTIFY request due to TSIG authentication failure for secondary zone: " + zoneInfo.DisplayName);
+
+                    return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NotAuth, request.Question) { Tag = DnsServerResponseType.Authoritative };
+                }
+            }
+
             _log.Write(remoteEP, protocol, "DNS Server received a NOTIFY request for secondary zone: " + zoneInfo.DisplayName);
 
             if ((request.Answer.Count > 0) && (request.Answer[0].Type == DnsResourceRecordType.SOA))
             {
                 IReadOnlyList<DnsResourceRecord> localSoaRecords = zoneInfo.ApexZone.GetRecords(DnsResourceRecordType.SOA);
+                uint localSerial = (localSoaRecords[0].RDATA as DnsSOARecordData).Serial;
+                uint notifySerial = (request.Answer[0].RDATA as DnsSOARecordData).Serial;
 
-                if (!DnsSOARecordData.IsZoneUpdateAvailable((localSoaRecords[0].RDATA as DnsSOARecordData).Serial, (request.Answer[0].RDATA as DnsSOARecordData).Serial))
+                //expired / never-transferred secondary must still refresh; a live serial 0 uses RFC 1982
+                bool forceRefresh = (zoneInfo.ApexZone is SecondaryZone secondaryZone) && secondaryZone.IsExpired;
+
+                if (!forceRefresh && !DnsSOARecordData.IsZoneUpdateAvailable(localSerial, notifySerial))
                 {
                     //no update was available
                     return new DnsDatagram(request.Identifier, true, DnsOpcode.Notify, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question) { Tag = DnsServerResponseType.Authoritative };
@@ -4166,12 +4296,12 @@ namespace DnsServerCore.Dns
 
                         if ((secondaryCatalogZone is not null) && !zoneInfo.OverrideCatalogPrimaryNameServers)
                         {
-                            primaryNameServerAddresses = await zoneInfo.ApexZone.GetResolvedNameServerAddressesAsync(secondaryCatalogZone.PrimaryNameServerAddresses);
+                            primaryNameServerAddresses = await zoneInfo.ApexZone.GetResolvedNameServerAddressesAsync(secondaryCatalogZone.PrimaryNameServerAddresses, forOutboundConnection: true);
                             primaryZoneTransferProtocol = secondaryCatalogZone.PrimaryZoneTransferProtocol;
                         }
                         else
                         {
-                            primaryNameServerAddresses = await zoneInfo.ApexZone.GetResolvedPrimaryNameServerAddressesAsync();
+                            primaryNameServerAddresses = await zoneInfo.ApexZone.GetResolvedPrimaryNameServerAddressesAsync(forOutboundConnection: true);
                             primaryZoneTransferProtocol = zoneInfo.PrimaryZoneTransferProtocol;
                         }
 
@@ -4214,10 +4344,21 @@ namespace DnsServerCore.Dns
                                 break;
                         }
 
+                        //forward with the primary's transfer TSIG key, not the client's authenticated key
+                        string primaryTsigKeyName;
+                        if ((secondaryCatalogZone is not null) && !zoneInfo.OverrideCatalogPrimaryNameServers)
+                            primaryTsigKeyName = secondaryCatalogZone.PrimaryZoneTransferTsigKeyName;
+                        else
+                            primaryTsigKeyName = zoneInfo.PrimaryZoneTransferTsigKeyName;
+
                         TsigKey key = null;
 
-                        if (!string.IsNullOrEmpty(tsigAuthenticatedKeyName) && ((_tsigKeys is null) || !_tsigKeys.TryGetValue(tsigAuthenticatedKeyName.ToLowerInvariant(), out key)))
-                            throw new DnsServerException("DNS Server does not have TSIG key '" + tsigAuthenticatedKeyName + "' configured to authenticate dynamic updates for " + zoneInfo.TypeName + " zone: " + zoneInfo.DisplayName);
+                        if (!string.IsNullOrEmpty(primaryTsigKeyName))
+                        {
+                            primaryTsigKeyName = SecondaryZone.NormalizeZoneTransferTsigKeyName(primaryTsigKeyName);
+                            if ((_tsigKeys is null) || !_tsigKeys.TryGetValue(primaryTsigKeyName, out key))
+                                throw new DnsServerException("DNS Server does not have TSIG key '" + primaryTsigKeyName + "' configured to forward dynamic updates for " + zoneInfo.TypeName + " zone: " + zoneInfo.DisplayName);
+                        }
 
                         DnsClient dnsClient = new DnsClient(primaryNameServerAddresses);
 
@@ -4226,6 +4367,7 @@ namespace DnsServerCore.Dns
                         dnsClient.Retries = _forwarderRetries;
                         dnsClient.Timeout = _forwarderTimeout;
                         dnsClient.Concurrency = 1;
+                        dnsClient.AllowPrivateNameServers = _allowPrivateNameServers;
 
                         DnsDatagram newRequest = request.Clone();
                         newRequest.SetRandomIdentifier();
@@ -4265,10 +4407,13 @@ namespace DnsServerCore.Dns
                     return new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.Refused, request.Question) { Tag = DnsServerResponseType.Authoritative };
             }
 
-            async Task<bool> IsZoneNameServerAllowedAsync(ApexZone apexZone)
+            ApexZone memberApexZone = zoneInfo.ApexZone;
+
+            async Task<bool> IsZoneNameServerAllowedAsync()
             {
+                //NS allow-list is always the member zone's secondaries, not the catalog apex
                 IPAddress remoteAddress = remoteEP.Address;
-                IReadOnlyList<NameServerAddress> secondaryNameServers = await apexZone.GetResolvedSecondaryNameServerAddressesAsync();
+                IReadOnlyList<NameServerAddress> secondaryNameServers = await memberApexZone.GetResolvedSecondaryNameServerAddressesAsync();
 
                 foreach (NameServerAddress secondaryNameServer in secondaryNameServers)
                 {
@@ -4287,13 +4432,13 @@ namespace DnsServerCore.Dns
                         return true;
 
                     case AuthZoneTransfer.AllowOnlyZoneNameServers:
-                        return await IsZoneNameServerAllowedAsync(apexZone);
+                        return await IsZoneNameServerAllowedAsync();
 
                     case AuthZoneTransfer.UseSpecifiedNetworkACL:
                         return NetworkAccessControl.IsAddressAllowed(remoteEP.Address, apexZone.ZoneTransferNetworkACL);
 
                     case AuthZoneTransfer.AllowZoneNameServersAndUseSpecifiedNetworkACL:
-                        return NetworkAccessControl.IsAddressAllowed(remoteEP.Address, apexZone.ZoneTransferNetworkACL) || await IsZoneNameServerAllowedAsync(apexZone);
+                        return NetworkAccessControl.IsAddressAllowed(remoteEP.Address, apexZone.ZoneTransferNetworkACL) || await IsZoneNameServerAllowedAsync();
 
                     case AuthZoneTransfer.Deny:
                     default:
@@ -4328,7 +4473,7 @@ namespace DnsServerCore.Dns
                 }
             }
 
-            ApexZone apexZone = zoneInfo.ApexZone;
+            ApexZone apexZone = memberApexZone;
 
             CatalogZone catalogZone = apexZone.CatalogZone;
             if (catalogZone is not null)
@@ -4471,7 +4616,7 @@ namespace DnsServerCore.Dns
                             switch (lastRR.Type)
                             {
                                 case DnsResourceRecordType.CNAME:
-                                    response = await ProcessCNAMEAsync(request, response, remoteEP, protocol, isRecursionAllowed, skipDnsAppAuthoritativeRequestHandlers, _clientTimeout, context ?? new DnsClient.ResolverContext());
+                                    response = await ProcessCNAMEAsync(request, response, remoteEP, protocol, isRecursionAllowed, skipDnsAppAuthoritativeRequestHandlers, _clientTimeout, context ?? CreateResolverContext());
                                     if (response is null)
                                         return null;
 
@@ -4483,7 +4628,7 @@ namespace DnsServerCore.Dns
                                     if (!ReferenceEquals(cloakedResponse, response))
                                         return cloakedResponse;
 
-                                    return await ProcessANAMEAsync(request, response, remoteEP, protocol, isRecursionAllowed, skipDnsAppAuthoritativeRequestHandlers, _clientTimeout, context ?? new DnsClient.ResolverContext());
+                                    return await ProcessANAMEAsync(request, response, remoteEP, protocol, isRecursionAllowed, skipDnsAppAuthoritativeRequestHandlers, _clientTimeout, context ?? CreateResolverContext());
                             }
                         }
                     }
@@ -4522,7 +4667,7 @@ namespace DnsServerCore.Dns
 
                             case DnsResourceRecordType.APP:
                                 if (context is null)
-                                    context = new DnsClient.ResolverContext();
+                                    context = CreateResolverContext();
 
                                 response = await ProcessAPPAsync(request, response, remoteEP, protocol, isRecursionAllowed, skipDnsAppAuthoritativeRequestHandlers, _clientTimeout, context);
                                 if (response is null)
@@ -5645,7 +5790,7 @@ namespace DnsServerCore.Dns
                     return blockedResponse;
             }
 
-            DnsClient.ResolverContext context = new DnsClient.ResolverContext();
+            DnsClient.ResolverContext context = CreateResolverContext();
 
             DnsDatagram response = await RecursiveResolveAsync(request, remoteEP, conditionalForwarders, dnssecValidation, false, skipDnsAppAuthoritativeRequestHandlers, clientTimeout, context);
             if (response is null)
@@ -5679,6 +5824,91 @@ namespace DnsServerCore.Dns
             }
 
             return response;
+        }
+
+        //Config/UI load must keep HMAC-MD5/SHA1 keys working; new keys can still opt in via allowLegacyAlgorithms.
+        internal static bool TryCreateConfiguredTsigKey(string keyName, string sharedSecret, TsigAlgorithm algorithm, out TsigKey key, out Exception error)
+        {
+            try
+            {
+                key = new TsigKey(keyName, sharedSecret, algorithm, allowLegacyAlgorithms: true);
+                error = null;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                key = null;
+                error = ex;
+                return false;
+            }
+        }
+
+        internal static bool IsLegacyTsigAlgorithmName(string algorithmName)
+        {
+            if (string.IsNullOrWhiteSpace(algorithmName))
+                return false;
+
+            if (algorithmName.Equals("hmac-md5", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return algorithmName.Equals(DnsTSIGRecordData.ALGORITHM_NAME_HMAC_MD5, StringComparison.OrdinalIgnoreCase)
+                || algorithmName.Equals(DnsTSIGRecordData.ALGORITHM_NAME_HMAC_SHA1, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal DnsClient.ResolverContext CreateResolverContext()
+        {
+            return new DnsClient.ResolverContext { AllowPrivateNameServers = _allowPrivateNameServers };
+        }
+
+        internal static bool TryApplyInsecureDohPolicy(NameServerAddress forwarder, bool allowInsecureDohUpstreams, out NameServerAddress policyForwarder)
+        {
+            try
+            {
+                policyForwarder = forwarder.ApplyInsecureHttpPolicy(allowInsecureDohUpstreams);
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                policyForwarder = null;
+                return false;
+            }
+        }
+
+        internal static IReadOnlyList<NameServerAddress> NormalizeNameServerAddresses(IReadOnlyList<NameServerAddress> nameServers, bool allowInsecureDohUpstreams)
+        {
+            if ((nameServers is null) || (nameServers.Count == 0))
+                return null;
+
+            List<NameServerAddress> normalized = new List<NameServerAddress>(nameServers.Count);
+
+            foreach (NameServerAddress nameServer in nameServers)
+            {
+                if (TryApplyInsecureDohPolicy(nameServer, allowInsecureDohUpstreams, out NameServerAddress policyNameServer))
+                    normalized.Add(policyNameServer);
+            }
+
+            return normalized.Count > 0 ? normalized : null;
+        }
+
+        static IReadOnlyList<NameServerAddress> NormalizeForwarders(IReadOnlyList<NameServerAddress> forwarders, bool allowInsecureDohUpstreams)
+        {
+            return NormalizeNameServerAddresses(forwarders, allowInsecureDohUpstreams);
+        }
+
+        void ConfigureDnsClient(DnsClient dnsClient, IDnsCache dnsCache, bool dnssecValidation, NetworkAddress eDnsClientSubnet, string conditionalForwardingZoneCut)
+        {
+            dnsClient.Cache = dnsCache;
+            dnsClient.Proxy = _proxy;
+            dnsClient.IPv6Mode = _ipv6Mode;
+            dnsClient.RandomizeName = _randomizeName;
+            dnsClient.Retries = _forwarderRetries;
+            dnsClient.Timeout = _forwarderTimeout;
+            dnsClient.Concurrency = _forwarderConcurrency;
+            dnsClient.UdpPayloadSize = _udpPayloadSize;
+            dnsClient.DnssecValidation = dnssecValidation;
+            dnsClient.EDnsClientSubnet = eDnsClientSubnet;
+            dnsClient.ConditionalForwardingZoneCut = conditionalForwardingZoneCut;
+            dnsClient.AllowPrivateNameServers = _allowPrivateNameServers;
         }
 
         //RFC 8767: try stale after waiting up to maxWait, leaving ~200ms before the client timeout when possible.
@@ -6055,7 +6285,8 @@ namespace DnsServerCore.Dns
                         {
                             foreach (DnsResourceRecord conditionalForwarder in conditionalForwarders)
                             {
-                                NameServerAddress nameServer = (conditionalForwarder.RDATA as DnsForwarderRecordData).NameServer;
+                                if (!(conditionalForwarder.RDATA as DnsForwarderRecordData).TryGetNameServer(_allowInsecureDohUpstreams, out NameServerAddress nameServer))
+                                    continue;
 
                                 if (strForwarders is null)
                                     strForwarders = nameServer.ToString();
@@ -6212,7 +6443,7 @@ namespace DnsServerCore.Dns
                                     //refresh forwarder IPEndPoint if stale
                                     resolveTasks.Add(TechnitiumLibrary.TaskExtensions.TimeoutAsync(async delegate (CancellationToken cancellationToken1)
                                     {
-                                        await forwarder.RecursiveResolveIPAddressAsync(dnsCache, null, _ipv6Mode, _udpPayloadSize, _randomizeName, _resolverRetries, _resolverTimeout, _resolverConcurrency, _resolverMaxStackCount, cancellationToken1);
+                                        await forwarder.RecursiveResolveIPAddressAsync(dnsCache, null, _ipv6Mode, _udpPayloadSize, _randomizeName, _resolverRetries, _resolverTimeout, _resolverConcurrency, _resolverMaxStackCount, cancellationToken1, _allowPrivateNameServers);
                                         return forwarder;
                                     }, RECURSIVE_RESOLUTION_TIMEOUT, cancellationToken));
                                 }
@@ -6246,18 +6477,7 @@ namespace DnsServerCore.Dns
 
                     //query forwarders and update cache
                     DnsClient dnsClient = new DnsClient(forwarders);
-
-                    dnsClient.Cache = dnsCache;
-                    dnsClient.Proxy = _proxy;
-                    dnsClient.IPv6Mode = _ipv6Mode;
-                    dnsClient.RandomizeName = _randomizeName;
-                    dnsClient.Retries = _forwarderRetries;
-                    dnsClient.Timeout = _forwarderTimeout;
-                    dnsClient.Concurrency = _forwarderConcurrency;
-                    dnsClient.UdpPayloadSize = _udpPayloadSize;
-                    dnsClient.DnssecValidation = dnssecValidation;
-                    dnsClient.EDnsClientSubnet = eDnsClientSubnet;
-                    dnsClient.ConditionalForwardingZoneCut = question.Name; //adding zone cut to allow CNAME domains to be resolved independently to handle cases when private/forwarder zone is configured for them
+                    ConfigureDnsClient(dnsClient, dnsCache, dnssecValidation, eDnsClientSubnet, question.Name);
 
                     return await dnsClient.ResolveAsync(question, cancellationToken);
                 }
@@ -6279,7 +6499,7 @@ namespace DnsServerCore.Dns
                                     //refresh forwarder IPEndPoint if stale
                                     await TechnitiumLibrary.TaskExtensions.TimeoutAsync(delegate (CancellationToken cancellationToken1)
                                     {
-                                        return forwarder.RecursiveResolveIPAddressAsync(dnsCache, null, _ipv6Mode, _udpPayloadSize, _randomizeName, _resolverRetries, _resolverTimeout, _resolverConcurrency, _resolverMaxStackCount, cancellationToken1);
+                                        return forwarder.RecursiveResolveIPAddressAsync(dnsCache, null, _ipv6Mode, _udpPayloadSize, _randomizeName, _resolverRetries, _resolverTimeout, _resolverConcurrency, _resolverMaxStackCount, cancellationToken1, _allowPrivateNameServers);
                                     }, RECURSIVE_RESOLUTION_TIMEOUT, cancellationToken);
                                 }
                                 catch (Exception ex)
@@ -6294,18 +6514,7 @@ namespace DnsServerCore.Dns
 
                         //query forwarder and update cache
                         DnsClient dnsClient = new DnsClient(forwarder);
-
-                        dnsClient.Cache = dnsCache;
-                        dnsClient.Proxy = _proxy;
-                        dnsClient.IPv6Mode = _ipv6Mode;
-                        dnsClient.RandomizeName = _randomizeName;
-                        dnsClient.Retries = _forwarderRetries;
-                        dnsClient.Timeout = _forwarderTimeout;
-                        dnsClient.Concurrency = _forwarderConcurrency;
-                        dnsClient.UdpPayloadSize = _udpPayloadSize;
-                        dnsClient.DnssecValidation = dnssecValidation;
-                        dnsClient.EDnsClientSubnet = eDnsClientSubnet;
-                        dnsClient.ConditionalForwardingZoneCut = question.Name; //adding zone cut to allow CNAME domains to be resolved independently to handle cases when private/forwarder zone is configured for them
+                        ConfigureDnsClient(dnsClient, dnsCache, dnssecValidation, eDnsClientSubnet, question.Name);
 
                         try
                         {
@@ -6388,16 +6597,19 @@ namespace DnsServerCore.Dns
                 if (forwarder.Forwarder.Equals("this-server", StringComparison.OrdinalIgnoreCase))
                     continue; //skip resolving
 
+                if (!forwarder.TryGetNameServer(_allowInsecureDohUpstreams, out NameServerAddress nameServer))
+                    continue; //cleartext DoH rejected by policy
+
                 NetProxy proxy = forwarder.GetProxy(_proxy);
                 if (proxy is null)
                 {
                     //recursive resolve forwarder only when proxy is null else let proxy resolve it to allow using .onion or private domains
-                    if (forwarder.NameServer.IsIPEndPointStale)
+                    if (nameServer.IsIPEndPointStale)
                     {
                         //refresh forwarder IPEndPoint if stale
                         resolveTasks.Add(TechnitiumLibrary.TaskExtensions.TimeoutAsync(delegate (CancellationToken cancellationToken1)
                         {
-                            return forwarder.NameServer.RecursiveResolveIPAddressAsync(dnsCache, null, _ipv6Mode, _udpPayloadSize, _randomizeName, _resolverRetries, _resolverTimeout, _resolverConcurrency, _resolverMaxStackCount, cancellationToken1);
+                            return nameServer.RecursiveResolveIPAddressAsync(dnsCache, null, _ipv6Mode, _udpPayloadSize, _randomizeName, _resolverRetries, _resolverTimeout, _resolverConcurrency, _resolverMaxStackCount, cancellationToken1, _allowPrivateNameServers);
                         }, RECURSIVE_RESOLUTION_TIMEOUT));
                     }
                 }
@@ -6428,7 +6640,10 @@ namespace DnsServerCore.Dns
 
                     DnsForwarderRecordData forwarder = conditionalForwarder.RDATA as DnsForwarderRecordData;
 
-                    if (forwarder.NameServer.IsIPEndPointStale && !forwarder.Forwarder.Equals("this-server", StringComparison.OrdinalIgnoreCase))
+                    if (!forwarder.TryGetNameServer(_allowInsecureDohUpstreams, out NameServerAddress nameServer))
+                        continue; //cleartext DoH rejected by policy
+
+                    if (nameServer.IsIPEndPointStale && !forwarder.Forwarder.Equals("this-server", StringComparison.OrdinalIgnoreCase))
                         continue; //skip stale forwarders since they failed to resolve
 
                     if (conditionalForwarderGroups.TryGetValue(forwarder.Priority, out List<DnsResourceRecord> conditionalForwardersEntry))
@@ -6449,6 +6664,8 @@ namespace DnsServerCore.Dns
 
             if (conditionalForwarderGroups.Count < 1)
             {
+                int fwdCount = 0;
+                int rejectedByPolicy = 0;
                 List<NameServerAddress> forwarders = new List<NameServerAddress>(conditionalForwarders.Count);
 
                 foreach (DnsResourceRecord conditionalForwarder in conditionalForwarders)
@@ -6456,8 +6673,16 @@ namespace DnsServerCore.Dns
                     if (conditionalForwarder.Type != DnsResourceRecordType.FWD)
                         continue;
 
-                    forwarders.Add((conditionalForwarder.RDATA as DnsForwarderRecordData).NameServer);
+                    fwdCount++;
+
+                    if ((conditionalForwarder.RDATA as DnsForwarderRecordData).TryGetNameServer(_allowInsecureDohUpstreams, out NameServerAddress nameServer))
+                        forwarders.Add(nameServer);
+                    else
+                        rejectedByPolicy++;
                 }
+
+                if ((fwdCount > 0) && (rejectedByPolicy == fwdCount))
+                    throw new DnsServerException("Conditional forwarders are not permitted by the cleartext DoH upstream policy.");
 
                 throw new DnsServerException("Failed to resolve forwarder domain name for all conditional forwarders: " + forwarders.Join(), lastResolverException);
             }
@@ -6623,7 +6848,10 @@ namespace DnsServerCore.Dns
             else
             {
                 //resolve via conditional forwarder
-                DnsClient dnsClient = new DnsClient(forwarder.NameServer);
+                if (!forwarder.TryGetNameServer(_allowInsecureDohUpstreams, out NameServerAddress nameServer))
+                    throw new DnsServerException("Conditional forwarder '" + forwarder.Forwarder + "' is not permitted by the cleartext DoH upstream policy.");
+
+                DnsClient dnsClient = new DnsClient(nameServer);
 
                 dnsClient.Cache = dnsCache;
                 dnsClient.Proxy = forwarder.GetProxy(_proxy);
@@ -6637,6 +6865,7 @@ namespace DnsServerCore.Dns
                 dnsClient.EDnsClientSubnet = eDnsClientSubnet;
                 dnsClient.AdvancedForwardingClientSubnet = advancedForwardingClientSubnet;
                 dnsClient.ConditionalForwardingZoneCut = conditionalForwardingZoneCut;
+                dnsClient.AllowPrivateNameServers = _allowPrivateNameServers;
 
                 return dnsClient.ResolveAsync(question, cancellationToken);
             }
@@ -6974,7 +7203,7 @@ namespace DnsServerCore.Dns
                 if (eDnsClientSubnet is not null)
                     request.SetShadowEDnsClientSubnetOption(eDnsClientSubnet, advancedForwardingClientSubnet);
 
-                _ = await RecursiveResolveAsync(request, remoteEP, conditionalForwarders, dnssecValidation, true, false, _clientTimeout, new DnsClient.ResolverContext());
+                _ = await RecursiveResolveAsync(request, remoteEP, conditionalForwarders, dnssecValidation, true, false, _clientTimeout, CreateResolverContext());
             }
             catch (Exception ex)
             {
@@ -8748,6 +8977,26 @@ namespace DnsServerCore.Dns
             set { _locallyServedDnsZones = value; }
         }
 
+        public bool AllowPrivateNameServers
+        {
+            get { return _allowPrivateNameServers; }
+            set
+            {
+                _allowPrivateNameServers = value;
+                _cacheZoneManager.AllowPrivateGlue = value;
+            }
+        }
+
+        public bool AllowInsecureDohUpstreams
+        {
+            get { return _allowInsecureDohUpstreams; }
+            set
+            {
+                _allowInsecureDohUpstreams = value;
+                _forwarders = NormalizeForwarders(_forwarders, value);
+            }
+        }
+
         public int ResolverRetries
         {
             get { return _resolverRetries; }
@@ -8961,7 +9210,7 @@ namespace DnsServerCore.Dns
         public IReadOnlyList<NameServerAddress> Forwarders
         {
             get { return _forwarders; }
-            set { _forwarders = value; }
+            set { _forwarders = NormalizeForwarders(value, _allowInsecureDohUpstreams); }
         }
 
         public bool ConcurrentForwarding

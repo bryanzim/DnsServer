@@ -62,6 +62,8 @@ namespace DnsServerCore.Auth
         string _passwordHash;
         AuthenticatorKeyUri _totpKeyUri;
         bool _totpEnabled;
+        long _totpLastAcceptedStep = -1; //RFC 6238 replay floor; persisted across restarts
+        readonly object _totpSync = new object(); //serialize Authenticator instances that share this floor
         bool _disabled;
         int _sessionTimeoutSeconds = 30 * 60; //default 30 mins
 
@@ -95,6 +97,7 @@ namespace DnsServerCore.Auth
                 case 2:
                 case 3:
                 case 4:
+                case 5:
                     _displayName = bR.BaseStream.ReadShortString();
                     _username = bR.BaseStream.ReadShortString();
 
@@ -137,6 +140,9 @@ namespace DnsServerCore.Auth
                                     _totpKeyUri = AuthenticatorKeyUri.Parse(otpKeyUri);
 
                                 _totpEnabled = bR.ReadBoolean();
+
+                                if (version >= 5)
+                                    _totpLastAcceptedStep = bR.ReadInt64();
                             }
                             break;
                     }
@@ -399,9 +405,7 @@ namespace DnsServerCore.Auth
                     if (_totpEnabled)
                         throw new InvalidOperationException("Time-based one-time password (TOTP) is already enabled for user: " + _username);
 
-                    Authenticator authenticator = new Authenticator(_totpKeyUri);
-
-                    if (!authenticator.IsTOTPValid(totp))
+                    if (!TryAcceptTotp(totp, out _))
                         throw new Exception("Invalid time-based one-time password (TOTP) was attempted for user: " + _username);
 
                     _totpEnabled = true;
@@ -423,6 +427,7 @@ namespace DnsServerCore.Auth
 
                     _totpKeyUri = null;
                     _totpEnabled = false;
+                    _totpLastAcceptedStep = -1;
                     break;
 
                 default:
@@ -479,7 +484,7 @@ namespace DnsServerCore.Auth
 
         public void WriteTo(BinaryWriter bW)
         {
-            bW.Write((byte)4);
+            bW.Write((byte)5);
 
             bW.BaseStream.WriteShortString(_displayName);
             bW.BaseStream.WriteShortString(_username);
@@ -509,6 +514,7 @@ namespace DnsServerCore.Auth
                         bW.Write(_totpKeyUri.ToString());
 
                     bW.Write(_totpEnabled);
+                    bW.Write(_totpLastAcceptedStep);
                     break;
             }
 
@@ -587,6 +593,45 @@ namespace DnsServerCore.Auth
 
         public bool TOTPEnabled
         { get { return _totpEnabled; } }
+
+        public long TotpLastAcceptedStep
+        { get { return System.Threading.Interlocked.Read(ref _totpLastAcceptedStep); } }
+
+        public void SetTotpLastAcceptedStep(long step)
+        {
+            if (step < -1)
+                throw new ArgumentOutOfRangeException(nameof(step));
+
+            while (true)
+            {
+                long current = System.Threading.Interlocked.Read(ref _totpLastAcceptedStep);
+                if (step <= current)
+                    return;
+
+                if (System.Threading.Interlocked.CompareExchange(ref _totpLastAcceptedStep, step, current) == current)
+                    return;
+            }
+        }
+
+        public bool TryAcceptTotp(string totp, out long matchedStep)
+        {
+            matchedStep = -1;
+
+            if (_totpKeyUri is null)
+                return false;
+
+            lock (_totpSync)
+            {
+                using (Authenticator authenticator = new Authenticator(_totpKeyUri, System.Threading.Interlocked.Read(ref _totpLastAcceptedStep)))
+                {
+                    if (!authenticator.TryValidateTOTP(totp, out matchedStep))
+                        return false;
+
+                    SetTotpLastAcceptedStep(matchedStep);
+                    return true;
+                }
+            }
+        }
 
         public bool Disabled
         {

@@ -373,6 +373,9 @@ namespace DnsServerCore.Tests
 
             public ushort UdpPayloadSize
             { get { return 1232; } }
+
+            public bool AllowInsecureDohUpstreams
+            { get { return false; } }
         }
     }
 }

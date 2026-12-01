@@ -448,6 +448,36 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
+        //RFC 9432 §4.1 / §5.1: multi-PTR member RRsets make the catalog broken — freeze, do not delete members
+        protected bool TryBuildCatalogMembersIndex(DnsServer dnsServer, out Dictionary<string, string> membersIndex)
+        {
+            membersIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            List<string> subDomains = new List<string>();
+            dnsServer.AuthZoneManager.ListSubDomains("zones." + _name, subDomains);
+
+            HashSet<string> seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string subDomain in subDomains)
+            {
+                IReadOnlyList<DnsResourceRecord> ptrRecords = dnsServer.AuthZoneManager.GetRecords(_name, subDomain + ".zones." + _name, DnsResourceRecordType.PTR);
+                if (ptrRecords.Count == 0)
+                    continue;
+
+                if (ptrRecords.Count != 1)
+                    return false; //broken catalog
+
+                string memberName = (ptrRecords[0].RDATA as DnsPTRRecordData).Domain.ToLowerInvariant();
+                if (!seenTargets.Add(memberName))
+                    return false; //duplicate PTR target across unique labels
+
+                if (!membersIndex.TryAdd(memberName, ptrRecords[0].Name))
+                    return false;
+            }
+
+            return true;
+        }
+
         #endregion
 
         #region DNSSEC

@@ -23,6 +23,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using TechnitiumLibrary;
+using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
@@ -37,6 +38,7 @@ namespace DnsServerCore.Dns.Zones
         bool _refreshTimerTriggered;
         bool _refreshInProgress; //guarded by _refreshTimerLock; prevents two RefreshZoneAsync calls overlapping on the same zone
         bool _refreshPending; //guarded by _refreshTimerLock; set when the timer fires while a refresh is in progress
+        bool _resyncRequested; //guarded by _refreshTimerLock; sticky when TriggerResync races an in-flight refresh
         const int REFRESH_TIMER_INTERVAL = 5000;
 
         const int REFRESH_TIMEOUT = 10000;
@@ -56,7 +58,7 @@ namespace DnsServerCore.Dns.Zones
         public StubZone(DnsServer dnsServer, AuthZoneInfo zoneInfo)
             : base(dnsServer, zoneInfo)
         {
-            _primaryNameServerAddresses = zoneInfo.PrimaryNameServerAddresses;
+            _primaryNameServerAddresses = NormalizePrimaryNameServerAddresses(zoneInfo.PrimaryNameServerAddresses, dnsServer.AllowInsecureDohUpstreams);
 
             _expiry = zoneInfo.Expiry;
             _isExpired = DateTime.UtcNow > _expiry;
@@ -67,17 +69,42 @@ namespace DnsServerCore.Dns.Zones
         private StubZone(DnsServer dnsServer, string name, IReadOnlyList<NameServerAddress> primaryNameServerAddresses)
             : base(dnsServer, name)
         {
-            PrimaryNameServerAddresses = primaryNameServerAddresses?.Convert(delegate (NameServerAddress nameServer)
-            {
-                if (nameServer.Protocol != DnsTransportProtocol.Udp)
-                    nameServer = nameServer.Clone(DnsTransportProtocol.Udp);
-
-                return nameServer;
-            });
+            PrimaryNameServerAddresses = NormalizePrimaryNameServerAddresses(primaryNameServerAddresses, dnsServer.AllowInsecureDohUpstreams);
 
             _isExpired = true; //new stub zone is considered expired till it refreshes
 
             _refreshTimer = new Timer(RefreshTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
+        }
+
+        // Stub refresh is UDP/53; drop cleartext DoH rejected by policy and non-53 addresses.
+        internal static IReadOnlyList<NameServerAddress> NormalizePrimaryNameServerAddresses(IReadOnlyList<NameServerAddress> addresses, bool allowInsecureDohUpstreams)
+        {
+            if ((addresses is null) || (addresses.Count == 0))
+                return null;
+
+            List<NameServerAddress> normalized = new List<NameServerAddress>(addresses.Count);
+
+            foreach (NameServerAddress catalogNameServer in addresses)
+            {
+                try
+                {
+                    NameServerAddress nameServer = catalogNameServer.ApplyInsecureHttpPolicy(allowInsecureDohUpstreams);
+
+                    if (nameServer.Protocol != DnsTransportProtocol.Udp)
+                        nameServer = nameServer.Clone(DnsTransportProtocol.Udp);
+
+                    if (nameServer.Port != 53)
+                        continue;
+
+                    normalized.Add(nameServer);
+                }
+                catch (ArgumentException)
+                {
+                    //cleartext DoH rejected by policy or invalid for stub use
+                }
+            }
+
+            return normalized.Count > 0 ? normalized : null;
         }
 
         #endregion
@@ -100,19 +127,24 @@ namespace DnsServerCore.Dns.Zones
                 }
                 else
                 {
-                    DnsClient dnsClient = new DnsClient(stubZone.PrimaryNameServerAddresses);
+                    IReadOnlyList<NameServerAddress> soaPrimaries = SecondaryZone.FilterPrivatePrimaryAddressesForCreate(stubZone.PrimaryNameServerAddresses, stubZone._dnsServer.AllowPrivateNameServers);
+                    if (soaPrimaries.Count == 0)
+                        throw new DnsServerException("DNS Server has no usable primary name server addresses for SOA probe (private addresses filtered) for: " + name);
+
+                    DnsClient dnsClient = new DnsClient(soaPrimaries);
                     List<Task> tasks = new List<Task>(dnsClient.Servers.Count);
 
                     foreach (NameServerAddress nameServerAddress in dnsClient.Servers)
                     {
                         if (nameServerAddress.IsIPEndPointStale)
-                            tasks.Add(nameServerAddress.ResolveIPAddressAsync(stubZone._dnsServer, stubZone._dnsServer.IPv6Mode));
+                            tasks.Add(nameServerAddress.ResolveIPAddressAsync(stubZone._dnsServer, stubZone._dnsServer.IPv6Mode, allowPrivateNameServers: stubZone._dnsServer.AllowPrivateNameServers));
                     }
 
                     await Task.WhenAll(tasks);
 
                     dnsClient.Proxy = stubZone._dnsServer.Proxy;
                     dnsClient.IPv6Mode = stubZone._dnsServer.IPv6Mode;
+                    dnsClient.AllowPrivateNameServers = stubZone._dnsServer.AllowPrivateNameServers;
 
                     DnsDatagram soaRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [soaQuestion], null, null, null, dnsServer.UdpPayloadSize);
 
@@ -202,13 +234,22 @@ namespace DnsServerCore.Dns.Zones
 
                 try
                 {
+                    lock (_refreshTimerLock)
+                    {
+                        if (_resyncRequested)
+                        {
+                            _resync = true;
+                            _resyncRequested = false;
+                        }
+                    }
+
                     if (Disabled && !_resync)
                         return;
 
                     _isExpired = DateTime.UtcNow > _expiry;
 
                     //get primary name server addresses
-                    IReadOnlyList<NameServerAddress> primaryNameServers = await GetResolvedPrimaryNameServerAddressesAsync();
+                    IReadOnlyList<NameServerAddress> primaryNameServers = await GetResolvedPrimaryNameServerAddressesAsync(forOutboundConnection: true);
 
                     if (primaryNameServers.Count == 0)
                     {
@@ -291,6 +332,7 @@ namespace DnsServerCore.Dns.Zones
 
                 client.Proxy = _dnsServer.Proxy;
                 client.IPv6Mode = _dnsServer.IPv6Mode;
+                client.AllowPrivateNameServers = _dnsServer.AllowPrivateNameServers;
                 client.Timeout = REFRESH_TIMEOUT;
                 client.Retries = REFRESH_RETRIES;
                 client.Concurrency = 1;
@@ -336,6 +378,7 @@ namespace DnsServerCore.Dns.Zones
 
                 client.Proxy = _dnsServer.Proxy;
                 client.IPv6Mode = _dnsServer.IPv6Mode;
+                client.AllowPrivateNameServers = _dnsServer.AllowPrivateNameServers;
                 client.Timeout = REFRESH_TIMEOUT;
                 client.Retries = REFRESH_RETRIES;
                 client.Concurrency = 1;
@@ -415,6 +458,12 @@ namespace DnsServerCore.Dns.Zones
 
             lock (_refreshTimerLock)
             {
+                if (_refreshInProgress)
+                {
+                    _refreshPending = true;
+                    return;
+                }
+
                 if (_refreshTimerTriggered)
                     return;
 
@@ -427,10 +476,20 @@ namespace DnsServerCore.Dns.Zones
         {
             lock (_refreshTimerLock)
             {
-                if (_refreshTimerTriggered)
-                    return;
-
                 _resync = true;
+
+                if (_refreshInProgress)
+                {
+                    _resyncRequested = true;
+                    _refreshPending = true;
+                    return;
+                }
+
+                if (_refreshTimerTriggered)
+                {
+                    _resyncRequested = true;
+                    return;
+                }
 
                 _refreshTimerTriggered = true;
                 _refreshTimer?.Change(0, Timeout.Infinite);

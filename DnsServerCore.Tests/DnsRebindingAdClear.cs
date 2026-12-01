@@ -170,6 +170,7 @@ namespace DnsServerCore.Tests
             public NetProxy Proxy => null;
             public IPv6Mode IPv6Mode => IPv6Mode.Enabled;
             public ushort UdpPayloadSize => 1232;
+            public bool AllowInsecureDohUpstreams => false;
         }
     }
 }

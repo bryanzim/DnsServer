@@ -1351,7 +1351,7 @@ namespace DnsServerCore
 
             private async Task<List<DnsResourceRecord>> ReadRecordsToImportFromAsync(string zoneName, AuthZoneType zoneType, string catalogZoneName, bool overwriteRecords, TextReader zoneFile)
             {
-                List<DnsResourceRecord> records = await ZoneFile.ReadZoneFileFromAsync(zoneFile, zoneName, _dnsWebService._dnsServer.AuthZoneManager.DefaultRecordTtl);
+                List<DnsResourceRecord> records = await ZoneFile.ReadZoneFileFromAsync(zoneFile, zoneName, _dnsWebService._dnsServer.AuthZoneManager.DefaultRecordTtl, _dnsWebService._dnsServer.AllowInsecureDohUpstreams);
                 List<DnsResourceRecord> newRecords = new List<DnsResourceRecord>(records.Count);
                 DateTime utcNow = DateTime.UtcNow;
 
@@ -3597,7 +3597,7 @@ namespace DnsServerCore
                                 {
                                     zoneInfo.PrimaryNameServerAddresses = primaryNameServerAddresses.Split(delegate (string address)
                                     {
-                                        NameServerAddress nameServer = NameServerAddress.Parse(address);
+                                        NameServerAddress nameServer = NameServerAddress.Parse(address, _dnsWebService._dnsServer.AllowInsecureDohUpstreams);
 
                                         if (nameServer.Protocol != primaryZoneTransferProtocol)
                                             nameServer = nameServer.Clone(primaryZoneTransferProtocol);
@@ -3634,7 +3634,7 @@ namespace DnsServerCore
                                 {
                                     zoneInfo.PrimaryNameServerAddresses = primaryNameServerAddresses.Split(delegate (string address)
                                     {
-                                        NameServerAddress nameServer = NameServerAddress.Parse(address);
+                                        NameServerAddress nameServer = NameServerAddress.Parse(address, _dnsWebService._dnsServer.AllowInsecureDohUpstreams);
 
                                         if (nameServer.Protocol != DnsTransportProtocol.Udp)
                                             nameServer = nameServer.Clone(DnsTransportProtocol.Udp);
@@ -4309,7 +4309,7 @@ namespace DnsServerCore
                             if (protocol == DnsTransportProtocol.Quic)
                                 DnsServer.ValidateQuicSupport();
 
-                            newRecord = new DnsResourceRecord(domain, type, DnsClass.IN, 0, new DnsForwarderRecordData(protocol, forwarder, dnssecValidation, proxyType, proxyAddress, proxyPort, proxyUsername, proxyPassword, priority));
+                            newRecord = new DnsResourceRecord(domain, type, DnsClass.IN, 0, new DnsForwarderRecordData(protocol, forwarder, dnssecValidation, proxyType, proxyAddress, proxyPort, proxyUsername, proxyPassword, priority, _dnsWebService._dnsServer.AllowInsecureDohUpstreams));
                         }
                         break;
 
@@ -5280,7 +5280,7 @@ namespace DnsServerCore
                                 DnsServer.ValidateQuicSupport();
 
                             oldRecord = new DnsResourceRecord(domain, type, DnsClass.IN, 0, DnsForwarderRecordData.CreatePartialRecordData(protocol, forwarder));
-                            newRecord = new DnsResourceRecord(newDomain, type, DnsClass.IN, 0, new DnsForwarderRecordData(newProtocol, newForwarder, dnssecValidation, proxyType, proxyAddress, proxyPort, proxyUsername, proxyPassword, priority));
+                            newRecord = new DnsResourceRecord(newDomain, type, DnsClass.IN, 0, new DnsForwarderRecordData(newProtocol, newForwarder, dnssecValidation, proxyType, proxyAddress, proxyPort, proxyUsername, proxyPassword, priority, _dnsWebService._dnsServer.AllowInsecureDohUpstreams));
                         }
                         break;
 
