@@ -19,6 +19,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using DnsServerCore.Dns.ResourceRecords;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -71,9 +72,18 @@ namespace DnsServerCore.Dns.Zones
                 new NetworkAccessControl(IPAddress.Parse("::1"), 128)
             ];
 
+        //matches ApexZone.GetZoneTransferNetworkACL for AuthZoneTransfer.Deny
+        readonly static IReadOnlyCollection<NetworkAccessControl> _zoneTransferDenyACL =
+            [
+                new NetworkAccessControl(IPAddress.Any, 0, true),
+                new NetworkAccessControl(IPAddress.IPv6Any, 0, true)
+            ];
+
         readonly static NetworkAccessControl _allowZoneNameServersAndUseSpecifiedNetworkACL = new NetworkAccessControl(IPAddress.Parse("224.0.0.0"), 32);
 
         Dictionary<string, string> _membersIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool _catalogVersionRejected; //legacy persisted flag: prior unsupported-version wipe semantics; still forces full reconcile
+        bool _catalogReconcileRequired; //RFC 9432 §5.1 freeze — full reconcile once the catalog is valid again
 
         #endregion
 
@@ -81,7 +91,10 @@ namespace DnsServerCore.Dns.Zones
 
         public SecondaryCatalogZone(DnsServer dnsServer, AuthZoneInfo zoneInfo)
             : base(dnsServer, zoneInfo)
-        { }
+        {
+            _catalogVersionRejected = zoneInfo.CatalogVersionRejected;
+            _catalogReconcileRequired = zoneInfo.CatalogReconcileRequired;
+        }
 
         public SecondaryCatalogZone(DnsServer dnsServer, string name, IReadOnlyList<NameServerAddress> primaryNameServerAddresses, DnsTransportProtocol primaryZoneTransferProtocol = DnsTransportProtocol.Tcp, string primaryZoneTransferTsigKeyName = null)
             : base(dnsServer, name, primaryNameServerAddresses, primaryZoneTransferProtocol, primaryZoneTransferTsigKeyName)
@@ -116,29 +129,85 @@ namespace DnsServerCore.Dns.Zones
             _membersIndex = membersIndex;
         }
 
+        //re-detect freeze / version-reject / provision drift after restart so flags are not memory-only
+        internal void EnsureCatalogStateAfterLoad()
+        {
+            switch (GetCatalogVersionStatus(out _))
+            {
+                case CatalogVersionStatus.MissingOrBroken:
+                    _catalogReconcileRequired = true;
+                    _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' loaded with a broken or missing version RRset; membership reconcile required.");
+                    return;
+
+                case CatalogVersionStatus.Unsupported:
+                    _catalogReconcileRequired = true;
+                    _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' loaded with an unsupported catalog version; membership reconcile required.");
+                    return;
+            }
+
+            if (IsCatalogMembershipBroken())
+            {
+                _catalogReconcileRequired = true;
+                _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' loaded with a broken members/coo RRset; membership reconcile required.");
+                return;
+            }
+
+            if (HasCatalogProvisionDivergence())
+                _catalogReconcileRequired = true;
+        }
+
+        internal bool NeedsCatalogReconcile
+        { get { return _catalogVersionRejected || _catalogReconcileRequired; } }
+
+        internal bool CatalogVersionRejected
+        { get { return _catalogVersionRejected; } }
+
+        internal bool CatalogReconcileRequired
+        { get { return _catalogReconcileRequired; } }
+
         #endregion
 
         #region secondary catalog
 
         public IReadOnlyCollection<string> GetAllMemberZoneNames()
         {
-            return _membersIndex.Keys;
+            //snapshot so concurrent IXFR/coo readers are not invalidated mid-enumeration
+            return _membersIndex.Keys.ToArray();
+        }
+
+        protected override async Task OnZoneTransferUpToDateAsync()
+        {
+            //SOA already current after a freeze/wipe — still run full reconcile when flags say membership lagged
+            if (NeedsCatalogReconcile)
+                await FinalizeZoneTransferAsync();
         }
 
         protected override async Task FinalizeZoneTransferAsync()
         {
             //secondary catalog does not maintain zone history; no need to call base method
-            string version = GetVersion();
-            if ((version is null) || !version.Equals("2", StringComparison.OrdinalIgnoreCase))
+            switch (GetCatalogVersionStatus(out string version))
             {
-                await RejectUnsupportedCatalogVersionAsync();
+                case CatalogVersionStatus.MissingOrBroken:
+                    //RFC 9432 §5.1: missing/multi version → freeze; do not wipe members
+                    FreezeCatalogMembership("broken or missing version RRset");
+                    return;
+
+                case CatalogVersionStatus.Unsupported:
+                    //RFC 9432 §4.2.1 / §5.1: unsupported version is a broken catalog — freeze; do not wipe members
+                    FreezeCatalogMembership("unsupported catalog version");
+                    return;
+            }
+
+            _catalogVersionRejected = false;
+            _catalogReconcileRequired = false;
+
+            if (IsCatalogMembershipBroken())
+            {
+                FreezeCatalogMembership("broken members/coo RRset");
                 return;
             }
 
-            Dictionary<string, string> updatedMembersIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (KeyValuePair<string, string> memberEntry in EnumerateCatalogMemberZones(_dnsServer))
-                updatedMembersIndex.TryAdd(memberEntry.Key.ToLowerInvariant(), memberEntry.Value);
+            TryBuildCatalogMembersIndex(_dnsServer, out Dictionary<string, string> updatedMembersIndex);
 
             Dictionary<string, object> membersToRemove = new Dictionary<string, object>();
             Dictionary<string, string> membersToAdd = new Dictionary<string, string>();
@@ -158,6 +227,23 @@ namespace DnsServerCore.Dns.Zones
                 }
             }
 
+            //orphans: provisioned under this catalog but missing from the new PTR index
+            foreach (AuthZoneInfo zoneInfo in _dnsServer.AuthZoneManager.GetAllZones())
+            {
+                if (zoneInfo.ApexZone is null)
+                    continue;
+
+                if (!_name.Equals(zoneInfo.ApexZone.CatalogZoneName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (ReferenceEquals(zoneInfo.ApexZone, this))
+                    continue;
+
+                string orphanName = zoneInfo.Name.ToLowerInvariant();
+                if (!updatedMembersIndex.ContainsKey(orphanName))
+                    membersToRemove.TryAdd(orphanName, null);
+            }
+
             foreach (KeyValuePair<string, string> updatedMemberEntry in updatedMembersIndex)
             {
                 if (_membersIndex.TryGetValue(updatedMemberEntry.Key, out _))
@@ -171,19 +257,59 @@ namespace DnsServerCore.Dns.Zones
                 membersToAdd.TryAdd(updatedMemberEntry.Key, updatedMemberEntry.Value);
             }
 
-            //set global custom properties
-            UpdateGlobalAllowQueryProperty();
-            UpdateGlobalAllowTransferAndTsigKeyNamesProperties();
+            //set global custom properties — soft-fail so ACL/TSIG setter throws cannot strand members after SOA sync
+            try
+            {
+                UpdateGlobalAllowQueryProperty();
+            }
+            catch (Exception ex)
+            {
+                _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' failed to apply global allow-query properties.", ex);
+            }
 
-            //add and remove member zones
+            try
+            {
+                UpdateGlobalAllowTransferAndTsigKeyNamesProperties();
+            }
+            catch (Exception ex)
+            {
+                _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' failed to apply global allow-transfer properties.", ex);
+            }
+
+            //publish index before provision so concurrent old-catalog coo/hand-off can see membership (same as IXFR)
+            Dictionary<string, string> priorMembersIndex = _membersIndex;
+            _membersIndex = new Dictionary<string, string>(updatedMembersIndex, StringComparer.OrdinalIgnoreCase);
+
+            //add and remove member zones — if a removal fails, restore that name into the published index
             if ((membersToRemove.Count > 0) || (membersToAdd.Count > 0))
-                await AddAndRemoveMemberZonesAsync(membersToRemove, membersToAdd);
+            {
+                HashSet<string> completedRemovals = await AddAndRemoveMemberZonesAsync(membersToRemove, membersToAdd);
+                bool removalFailed = false;
+                Dictionary<string, string> finalizedMembersIndex = new Dictionary<string, string>(_membersIndex, StringComparer.OrdinalIgnoreCase);
+
+                foreach (KeyValuePair<string, object> removedMember in membersToRemove)
+                {
+                    if (!completedRemovals.Contains(removedMember.Key))
+                    {
+                        if (priorMembersIndex.TryGetValue(removedMember.Key, out string priorDomain))
+                            finalizedMembersIndex[removedMember.Key] = priorDomain;
+                        else
+                            finalizedMembersIndex[removedMember.Key] = removedMember.Key;
+
+                        removalFailed = true;
+                    }
+                }
+
+                if (removalFailed)
+                {
+                    _membersIndex = finalizedMembersIndex;
+                    _catalogReconcileRequired = true;
+                }
+            }
 
             //set member zone custom properties
             if (updatedMembersIndex.Count > 0)
                 UpdateMemberZoneCustomProperties(updatedMembersIndex);
-
-            _membersIndex = updatedMembersIndex;
 
             _dnsServer.AuthZoneManager.SaveZoneFile(_name);
         }
@@ -191,10 +317,29 @@ namespace DnsServerCore.Dns.Zones
         protected override async Task FinalizeIncrementalZoneTransferAsync(IReadOnlyList<DnsResourceRecord> historyRecords)
         {
             //secondary catalog does not maintain zone history; no need to call base method
-            string version = GetVersion();
-            if ((version is null) || !version.Equals("2", StringComparison.OrdinalIgnoreCase))
+            switch (GetCatalogVersionStatus(out _))
             {
-                await RejectUnsupportedCatalogVersionAsync();
+                case CatalogVersionStatus.MissingOrBroken:
+                    FreezeCatalogMembership("broken or missing version RRset");
+                    return;
+
+                case CatalogVersionStatus.Unsupported:
+                    //RFC 9432 §4.2.1 / §5.1: unsupported version is a broken catalog — freeze; do not wipe members
+                    FreezeCatalogMembership("unsupported catalog version");
+                    return;
+            }
+
+            //full reconcile after §5.1 freeze / prior unsupported — IXFR deltas alone cannot restore skipped membership
+            if (_catalogVersionRejected || _catalogReconcileRequired)
+            {
+                await FinalizeZoneTransferAsync();
+                return;
+            }
+
+            //RFC 9432 §5.1: broken multi-PTR / multi-coo must freeze — do not apply IXFR member mutations
+            if (IsCatalogMembershipBroken())
+            {
+                FreezeCatalogMembership("broken members/coo RRset");
                 return;
             }
 
@@ -263,10 +408,15 @@ namespace DnsServerCore.Dns.Zones
                                     if (membersToAdd.ContainsKey(memberZoneName))
                                         break;
 
-                                    //RFC 9432 §5.6 zone reset: delete of the old unique label + add of the new one
-                                    //must reprovision; do not skip the add merely because the index still has the old label
-                                    if (_membersIndex.TryGetValue(memberZoneName, out string existingMemberZoneDomain) && !existingMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase) && !membersToRemove.ContainsKey(memberZoneName))
+                                    //RFC 9432 §5.6 zone reset: unique-label change must delete+recreate, not cancel the remove
+                                    bool labelChanged = _membersIndex.TryGetValue(memberZoneName, out string existingMemberZoneDomain) && !existingMemberZoneDomain.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase);
+                                    if (labelChanged)
+                                    {
+                                        membersToRemove[memberZoneName] = null;
+                                        membersToAdd[memberZoneName] = memberZoneDomain;
+                                        membersToUpdate[memberZoneName] = memberZoneDomain;
                                         break;
+                                    }
 
                                     membersToRemove.Remove(memberZoneName);
                                     membersToAdd[memberZoneName] = memberZoneDomain;
@@ -290,18 +440,30 @@ namespace DnsServerCore.Dns.Zones
                         {
                             switch (labels[2])
                             {
+                                case "group":
+                                    //allow-query.ext.group.<G>.zones.<catalog> → labels: zones, G, group, ext, …
+                                    //group.<unique>.zones.<catalog> (RFC 9432 §4.4.2) is a member property, not a group ACL
+                                    if ((labels.Length > 3) && labels[3].Equals("ext", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        string groupName = labels[1].ToLowerInvariant();
+                                        foreach (KeyValuePair<string, string> memberEntry in _membersIndex)
+                                        {
+                                            if (membersToRemove.ContainsKey(memberEntry.Key))
+                                                continue;
+
+                                            if (groupName.Equals(GetGroupProperty(memberEntry.Value), StringComparison.OrdinalIgnoreCase))
+                                                membersToUpdate.TryAdd(memberEntry.Key, memberEntry.Value);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        QueueMemberPropertyUpdateFromHistory(historyRecords, i, labels, membersToUpdate);
+                                    }
+                                    break;
+
                                 case "ext":
                                 case "coo":
-                                    string memberZoneDomain = labels[1] + "." + labels[0] + "." + _name;
-                                    DnsResourceRecord prevHistoryRecord = historyRecords[i - 1];
-
-                                    if (prevHistoryRecord.Name.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase) || prevHistoryRecord.Name.EndsWith("." + memberZoneDomain, StringComparison.OrdinalIgnoreCase))
-                                        break; //skip since its same member zone's custom property
-
-                                    IReadOnlyList<DnsResourceRecord> ptrRecords = _dnsServer.AuthZoneManager.GetRecords(_name, memberZoneDomain, DnsResourceRecordType.PTR);
-                                    if (ptrRecords.Count > 0)
-                                        membersToUpdate.TryAdd((ptrRecords[0].RDATA as DnsPTRRecordData).Domain.ToLowerInvariant(), memberZoneDomain);
-
+                                    QueueMemberPropertyUpdateFromHistory(historyRecords, i, labels, membersToUpdate);
                                     break;
                             }
                         }
@@ -310,12 +472,30 @@ namespace DnsServerCore.Dns.Zones
                 }
             }
 
-            //apply changes
+            //apply changes — soft-fail so ACL/TSIG setter throws cannot strand members after SOA sync
             if (updateGlobalAllowQueryProperty)
-                UpdateGlobalAllowQueryProperty();
+            {
+                try
+                {
+                    UpdateGlobalAllowQueryProperty();
+                }
+                catch (Exception ex)
+                {
+                    _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' failed to apply global allow-query properties.", ex);
+                }
+            }
 
             if (updateGlobalAllowTransferAndTsigKeyNamesProperties)
-                UpdateGlobalAllowTransferAndTsigKeyNamesProperties();
+            {
+                try
+                {
+                    UpdateGlobalAllowTransferAndTsigKeyNamesProperties();
+                }
+                catch (Exception ex)
+                {
+                    _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' failed to apply global allow-transfer properties.", ex);
+                }
+            }
 
             if (updateGlobalPrimariesProperty)
             {
@@ -326,55 +506,115 @@ namespace DnsServerCore.Dns.Zones
                 }
             }
 
+            //property updates for an indexed-but-unprovisioned member (e.g. primary-addresses.ext arrived after a permanent skip) must reprovision
+            foreach (KeyValuePair<string, string> memberEntry in membersToUpdate)
+            {
+                if (_dnsServer.AuthZoneManager.GetApexZone(memberEntry.Key) is null)
+                    membersToAdd.TryAdd(memberEntry.Key, memberEntry.Value);
+            }
+
+            //Index PTR membership before provision/coo so a concurrent old-catalog coo can migrate (RFC 9432 §5.6)
+            //copy-on-write so cross-catalog coo / DeleteZone readers never see a half-mutated Dictionary
+            if (membersToAdd.Count > 0)
+            {
+                Dictionary<string, string> indexedMembers = new Dictionary<string, string>(_membersIndex, StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, string> addedMember in membersToAdd)
+                    indexedMembers[addedMember.Key] = addedMember.Value;
+
+                _membersIndex = indexedMembers;
+            }
+
+            HashSet<string> completedRemovals = null;
+
             if ((membersToRemove.Count > 0) || (membersToAdd.Count > 0))
-                await AddAndRemoveMemberZonesAsync(membersToRemove, membersToAdd);
+                completedRemovals = await AddAndRemoveMemberZonesAsync(membersToRemove, membersToAdd);
 
             if (membersToUpdate.Count > 0)
                 UpdateMemberZoneCustomProperties(membersToUpdate);
 
             if ((membersToRemove.Count > 0) || (membersToAdd.Count > 0))
             {
-                //update members index
+                //finalize members index — only drop removals that completed delete/handoff; keep failed removals for reconcile
                 Dictionary<string, string> updatedMembersIndex = new Dictionary<string, string>(_membersIndex, StringComparer.OrdinalIgnoreCase);
+                bool removalFailed = false;
 
                 foreach (KeyValuePair<string, object> removedMember in membersToRemove)
-                    updatedMembersIndex.Remove(removedMember.Key);
-
-                foreach (KeyValuePair<string, string> addedMember in membersToAdd)
                 {
-                    ApexZone apexZone = _dnsServer.AuthZoneManager.GetApexZone(addedMember.Key);
-                    if ((apexZone is null) || !_name.Equals(apexZone.CatalogZoneName, StringComparison.OrdinalIgnoreCase))
-                        continue; //create failed or the name belongs to another zone; the retry will provision it
-
-                    updatedMembersIndex[addedMember.Key] = addedMember.Value; //replace a label kept from before this transfer
+                    if ((completedRemovals is not null) && completedRemovals.Contains(removedMember.Key))
+                        updatedMembersIndex.Remove(removedMember.Key);
+                    else
+                        removalFailed = true;
                 }
 
+                foreach (KeyValuePair<string, string> addedMember in membersToAdd)
+                    updatedMembersIndex[addedMember.Key] = addedMember.Value;
+
                 _membersIndex = updatedMembersIndex;
+
+                if (removalFailed)
+                    _catalogReconcileRequired = true;
             }
 
             _dnsServer.AuthZoneManager.SaveZoneFile(_name);
         }
 
-        private async Task AddAndRemoveMemberZonesAsync(Dictionary<string, object> membersToRemove, Dictionary<string, string> membersToAdd)
+        private async Task<HashSet<string>> AddAndRemoveMemberZonesAsync(Dictionary<string, object> membersToRemove, Dictionary<string, string> membersToAdd)
         {
-            //remove zones
+            HashSet<string> completedRemovals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            //remove zones — per-member soft-fail so one delete error cannot strand remaining removals
             foreach (KeyValuePair<string, object> removeMember in membersToRemove)
             {
-                ApexZone apexZone = _dnsServer.AuthZoneManager.GetApexZone(removeMember.Key);
-                if ((apexZone is not null) && _name.Equals(apexZone.CatalogZoneName, StringComparison.OrdinalIgnoreCase))
+                try
+                {
+                    ApexZone apexZone = _dnsServer.AuthZoneManager.GetApexZone(removeMember.Key);
+                    if ((apexZone is null) || !_name.Equals(apexZone.CatalogZoneName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        completedRemovals.Add(removeMember.Key);
+                        continue;
+                    }
+
+                    //RFC 9432 §5.6: if another secondary catalog already indexes this member (pending/complete coo), do not delete
+                    if (TryHandOffMemberInsteadOfDelete(apexZone, removeMember.Key))
+                    {
+                        completedRemovals.Add(removeMember.Key);
+                        continue;
+                    }
+
                     DeleteMemberZone(apexZone);
+                    completedRemovals.Add(removeMember.Key);
+                }
+                catch (Exception ex)
+                {
+                    _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' failed to remove member zone '" + removeMember.Key + "'.", ex);
+                }
             }
 
             //add zones
             List<Task> tasks = new List<Task>(membersToAdd.Count);
+            ConcurrentDictionary<string, byte> permanentProvisionSkips = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
             foreach (KeyValuePair<string, string> addMember in membersToAdd)
             {
                 string zoneName = addMember.Key;
                 string memberZoneDomain = addMember.Value;
 
+                try
+                {
                 ApexZone apexZone = _dnsServer.AuthZoneManager.GetApexZone(zoneName);
-                if (apexZone is null)
+                if (apexZone is not null)
+                {
+                    //RFC 9432 §5.6: when this catalog indexes first, adopt if the current owner published coo here
+                    if (!_name.Equals(apexZone.CatalogZoneName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!TryAdoptMemberFromChangeOfOwnership(apexZone, zoneName, memberZoneDomain))
+                        {
+                            //RFC 9432 §5.2: name clash — log and leave the existing zone alone
+                            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' cannot provision member zone '" + zoneName + "': zone already exists under catalog '" + (apexZone.CatalogZoneName ?? "<none>") + "'.");
+                        }
+                    }
+                }
+                else
                 {
                     //create zone
                     AuthZoneType zoneType = GetZoneTypeProperty(memberZoneDomain);
@@ -404,14 +644,14 @@ namespace DnsServerCore.Dns.Zones
                                             List<NameServerAddress> primaryNameServerAddressesList = new List<NameServerAddress>();
 
                                             primaryNameServerAddresses = primaryNameServerAddressesList;
-                                            primaryZoneTransferProtocol = DnsTransportProtocol.Tcp;
+                                            primaryZoneTransferProtocol = PrimaryZoneTransferProtocol;
                                             primaryZoneTransferTsigKeyName = SelectCatalogPrimaryTsigKeyName(primaries);
                                             overrideCatalogPrimaryNameServers = true;
 
                                             foreach (Tuple<IPAddress, string> primaryNameServer in primaries)
                                             {
-                                                if (primaryNameServer.Item2 == primaryZoneTransferTsigKeyName)
-                                                    primaryNameServerAddressesList.Add(new NameServerAddress(primaryNameServer.Item1, DnsTransportProtocol.Tcp));
+                                                if (string.Equals(primaryNameServer.Item2, primaryZoneTransferTsigKeyName, StringComparison.OrdinalIgnoreCase))
+                                                    primaryNameServerAddressesList.Add(new NameServerAddress(primaryNameServer.Item1, primaryZoneTransferProtocol));
                                             }
                                         }
                                         else
@@ -423,11 +663,18 @@ namespace DnsServerCore.Dns.Zones
                                         }
 
                                         AuthZoneInfo zoneInfo = await _dnsServer.AuthZoneManager.CreateSecondaryZoneAsync(zoneName, primaryNameServerAddresses, primaryZoneTransferProtocol, primaryZoneTransferTsigKeyName, false, true);
+                                        if (zoneInfo is null)
+                                        {
+                                            permanentProvisionSkips.TryAdd(zoneName, 0);
+                                            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' skipped provisioning primary-as-secondary member '" + zoneName + "': zone already exists.");
+                                            return;
+                                        }
 
                                         zoneInfo.OverrideCatalogPrimaryNameServers = overrideCatalogPrimaryNameServers;
 
                                         //set as catalog zone member
                                         zoneInfo.ApexZone.CatalogZoneName = _name;
+                                        _dnsServer.AuthZoneManager.SaveZoneFile(zoneInfo.Name);
 
                                         //raise event
                                         ZoneAdded?.Invoke(this, new SecondaryCatalogEventArgs(zoneInfo));
@@ -437,6 +684,9 @@ namespace DnsServerCore.Dns.Zones
                                     }
                                     catch (Exception ex)
                                     {
+                                        if (IsPermanentMemberProvisionFailure(ex))
+                                            permanentProvisionSkips.TryAdd(zoneName, 0);
+
                                         _dnsServer.LogManager.Write(ex);
                                     }
                                     finally
@@ -459,17 +709,30 @@ namespace DnsServerCore.Dns.Zones
                                     //create secondary zone
                                     try
                                     {
-                                        IReadOnlyList<NameServerAddress> primaryNameServerAddresses = GetPrimaryAddressesProperty(memberZoneDomain);
+                                        if (!TryGetPrimaryAddressesProperty(memberZoneDomain, out IReadOnlyList<NameServerAddress> primaryNameServerAddresses) || (primaryNameServerAddresses.Count == 0))
+                                        {
+                                            permanentProvisionSkips.TryAdd(zoneName, 0);
+                                            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' skipped provisioning secondary member '" + zoneName + "': primary-addresses.ext is missing or unusable.");
+                                            return;
+                                        }
+
                                         DnsTransportProtocol primaryZoneTransferProtocol = GetPrimaryZoneTransferProtocolProperty(memberZoneDomain);
                                         string primaryZoneTransferTsigKeyName = GetPrimaryZoneTransferTsigKeyNameProperty(memberZoneDomain);
                                         bool validateZone = GetZoneMdValidationProperty(memberZoneDomain);
 
                                         AuthZoneInfo zoneInfo = await _dnsServer.AuthZoneManager.CreateSecondaryZoneAsync(zoneName, primaryNameServerAddresses, primaryZoneTransferProtocol, primaryZoneTransferTsigKeyName, validateZone, true);
+                                        if (zoneInfo is null)
+                                        {
+                                            permanentProvisionSkips.TryAdd(zoneName, 0);
+                                            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' skipped provisioning secondary member '" + zoneName + "': zone already exists.");
+                                            return;
+                                        }
 
                                         zoneInfo.OverrideCatalogPrimaryNameServers = true; //always true for secondary member zones
 
                                         //set as catalog zone member
                                         zoneInfo.ApexZone.CatalogZoneName = _name;
+                                        _dnsServer.AuthZoneManager.SaveZoneFile(zoneInfo.Name);
 
                                         //raise event
                                         ZoneAdded?.Invoke(this, new SecondaryCatalogEventArgs(zoneInfo));
@@ -479,6 +742,9 @@ namespace DnsServerCore.Dns.Zones
                                     }
                                     catch (Exception ex)
                                     {
+                                        if (IsPermanentMemberProvisionFailure(ex))
+                                            permanentProvisionSkips.TryAdd(zoneName, 0);
+
                                         _dnsServer.LogManager.Write(ex);
                                     }
                                     finally
@@ -501,12 +767,26 @@ namespace DnsServerCore.Dns.Zones
                                     //create stub zone
                                     try
                                     {
-                                        IReadOnlyList<NameServerAddress> primaryNameServerAddresses = GetPrimaryAddressesProperty(memberZoneDomain);
+                                        if (!TryGetPrimaryAddressesProperty(memberZoneDomain, out IReadOnlyList<NameServerAddress> rawPrimaryAddresses) || (rawPrimaryAddresses.Count == 0))
+                                        {
+                                            permanentProvisionSkips.TryAdd(zoneName, 0);
+                                            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' skipped provisioning stub member '" + zoneName + "': primary-addresses.ext is missing or unusable.");
+                                            return;
+                                        }
+
+                                        IReadOnlyList<NameServerAddress> primaryNameServerAddresses = StubZone.NormalizePrimaryNameServerAddresses(rawPrimaryAddresses, _dnsServer.AllowInsecureDohUpstreams);
 
                                         AuthZoneInfo zoneInfo = await _dnsServer.AuthZoneManager.CreateStubZoneAsync(zoneName, primaryNameServerAddresses, true);
+                                        if (zoneInfo is null)
+                                        {
+                                            permanentProvisionSkips.TryAdd(zoneName, 0);
+                                            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' skipped provisioning stub member '" + zoneName + "': zone already exists.");
+                                            return;
+                                        }
 
                                         //set as catalog zone member
                                         zoneInfo.ApexZone.CatalogZoneName = _name;
+                                        _dnsServer.AuthZoneManager.SaveZoneFile(zoneInfo.Name);
 
                                         //raise event
                                         ZoneAdded?.Invoke(this, new SecondaryCatalogEventArgs(zoneInfo));
@@ -516,6 +796,9 @@ namespace DnsServerCore.Dns.Zones
                                     }
                                     catch (Exception ex)
                                     {
+                                        if (IsPermanentMemberProvisionFailure(ex))
+                                            permanentProvisionSkips.TryAdd(zoneName, 0);
+
                                         _dnsServer.LogManager.Write(ex);
                                     }
                                     finally
@@ -535,9 +818,16 @@ namespace DnsServerCore.Dns.Zones
                                 try
                                 {
                                     AuthZoneInfo zoneInfo = _dnsServer.AuthZoneManager.CreateSecondaryForwarderZone(zoneName, PrimaryNameServerAddresses, PrimaryZoneTransferProtocol, PrimaryZoneTransferTsigKeyName);
+                                    if (zoneInfo is null)
+                                    {
+                                        permanentProvisionSkips.TryAdd(zoneName, 0);
+                                        _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' skipped provisioning forwarder member '" + zoneName + "': zone already exists.");
+                                        break;
+                                    }
 
                                     //set as catalog zone member
                                     zoneInfo.ApexZone.CatalogZoneName = _name;
+                                    _dnsServer.AuthZoneManager.SaveZoneFile(zoneInfo.Name);
 
                                     //raise event
                                     ZoneAdded?.Invoke(this, new SecondaryCatalogEventArgs(zoneInfo));
@@ -547,11 +837,20 @@ namespace DnsServerCore.Dns.Zones
                                 }
                                 catch (Exception ex)
                                 {
+                                    if (IsPermanentMemberProvisionFailure(ex))
+                                        permanentProvisionSkips.TryAdd(zoneName, 0);
+
                                     _dnsServer.LogManager.Write(ex);
                                 }
                             }
                             break;
                     }
+                }
+                }
+                catch (Exception ex)
+                {
+                    //bad member catalog data must not abort provisioning remaining members (RFC 9432)
+                    _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' failed to provision member zone '" + zoneName + "'.", ex);
                 }
             }
 
@@ -559,11 +858,17 @@ namespace DnsServerCore.Dns.Zones
             foreach (Task task in tasks)
                 await task;
 
+            //only retry transient create failures — permanent primary-addresses skips must not force forever AXFR
             foreach (KeyValuePair<string, string> addMember in membersToAdd)
             {
+                if (permanentProvisionSkips.ContainsKey(addMember.Key))
+                    continue;
+
                 if (_dnsServer.AuthZoneManager.GetApexZone(addMember.Key) is null)
                     RequestMemberProvisionRetry();
             }
+
+            return completedRemovals;
         }
 
         private void UpdateGlobalAllowQueryProperty()
@@ -638,148 +943,230 @@ namespace DnsServerCore.Dns.Zones
                 ApexZone memberApexZone = _dnsServer.AuthZoneManager.GetApexZone(zoneName);
                 if ((memberApexZone is not null) && _name.Equals(memberApexZone.CatalogZoneName, StringComparison.OrdinalIgnoreCase))
                 {
-                    //change of ownership property
+                    try
                     {
-                        string newCatalogZoneName = GetChangeOfOwnershipProperty(memberZoneDomain);
-                        if (newCatalogZoneName is not null)
-                        {
-                            ApexZone catalogApexZone = _dnsServer.AuthZoneManager.GetApexZone(newCatalogZoneName);
-                            if (catalogApexZone is SecondaryCatalogZone secondaryCatalogZone)
-                            {
-                                //RFC 9432 §5.6: migrate only once the member appears in the new catalog
-                                if (secondaryCatalogZone._membersIndex.ContainsKey(zoneName))
-                                    memberApexZone.CatalogZoneName = secondaryCatalogZone._name;
-                            }
-                            else
-                            {
-                                //no such secondary catalog zone exists; delete member zone
-                                DeleteMemberZone(memberApexZone);
-                                continue;
-                            }
-                        }
+                        UpdateSingleMemberZoneCustomProperties(memberApexZone, zoneName, memberZoneDomain);
                     }
-
-                    //allow query member zone custom property
+                    catch (Exception ex)
                     {
-                        IReadOnlyCollection<NetworkAccessControl> allowQueryACL = GetAllowQueryProperty(memberZoneDomain);
-                        if (allowQueryACL.Count > 0)
-                        {
-                            memberApexZone.QueryAccess = GetQueryAccessType(allowQueryACL);
-
-                            switch (memberApexZone.QueryAccess)
-                            {
-                                case AuthZoneQueryAccess.UseSpecifiedNetworkACL:
-                                    memberApexZone.QueryAccessNetworkACL = allowQueryACL;
-                                    break;
-
-                                case AuthZoneQueryAccess.AllowZoneNameServersAndUseSpecifiedNetworkACL:
-                                    memberApexZone.QueryAccessNetworkACL = GetFilteredACL(allowQueryACL);
-                                    break;
-
-                                default:
-                                    memberApexZone.QueryAccessNetworkACL = null;
-                                    break;
-                            }
-
-                            memberApexZone.OverrideCatalogQueryAccess = true;
-                        }
-                        else
-                        {
-                            memberApexZone.OverrideCatalogQueryAccess = false;
-                            memberApexZone.QueryAccess = AuthZoneQueryAccess.Allow;
-                            memberApexZone.QueryAccessNetworkACL = null;
-                        }
+                        //bad member catalog data must not strand remaining members (RFC 9432)
+                        _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' failed to update member zone '" + zoneName + "'.", ex);
                     }
-
-                    if (memberApexZone is StubZone stubZone)
-                    {
-                        //primary addresses property
-                        stubZone.PrimaryNameServerAddresses = GetPrimaryAddressesProperty(memberZoneDomain);
-                    }
-                    else if (memberApexZone is SecondaryForwarderZone)
-                    {
-                        //do nothing
-                    }
-                    else if (memberApexZone is SecondaryZone secondaryZone)
-                    {
-                        AuthZoneType zoneType = GetZoneTypeProperty(memberZoneDomain);
-                        if (zoneType == AuthZoneType.Secondary)
-                        {
-                            secondaryZone.PrimaryNameServerAddresses = GetPrimaryAddressesProperty(memberZoneDomain);
-                            secondaryZone.PrimaryZoneTransferProtocol = GetPrimaryZoneTransferProtocolProperty(memberZoneDomain);
-                            secondaryZone.PrimaryZoneTransferTsigKeyName = GetPrimaryZoneTransferTsigKeyNameProperty(memberZoneDomain);
-                            secondaryZone.ValidateZone = GetZoneMdValidationProperty(memberZoneDomain);
-                        }
-                        else
-                        {
-                            //primaries property
-                            List<Tuple<IPAddress, string>> primaries = GetPrimariesProperty(memberZoneDomain);
-                            if (primaries.Count == 0)
-                                primaries = GetPrimariesProperty(_name);
-
-                            if (primaries.Count > 0)
-                            {
-                                List<NameServerAddress> primaryNameServerAddresses = new List<NameServerAddress>();
-                                string primaryZoneTransferTsigKeyName = SelectCatalogPrimaryTsigKeyName(primaries);
-
-                                foreach (Tuple<IPAddress, string> primaryNameServer in primaries)
-                                {
-                                    if (primaryNameServer.Item2 == primaryZoneTransferTsigKeyName)
-                                        primaryNameServerAddresses.Add(new NameServerAddress(primaryNameServer.Item1, DnsTransportProtocol.Tcp));
-                                }
-
-                                secondaryZone.PrimaryNameServerAddresses = primaryNameServerAddresses;
-                                secondaryZone.PrimaryZoneTransferProtocol = DnsTransportProtocol.Tcp;
-                                secondaryZone.PrimaryZoneTransferTsigKeyName = primaryZoneTransferTsigKeyName;
-                                secondaryZone.OverrideCatalogPrimaryNameServers = true;
-                            }
-                            else
-                            {
-                                secondaryZone.OverrideCatalogPrimaryNameServers = false;
-                                secondaryZone.PrimaryNameServerAddresses = null;
-                                secondaryZone.PrimaryZoneTransferProtocol = DnsTransportProtocol.Tcp;
-                                secondaryZone.PrimaryZoneTransferTsigKeyName = null;
-                            }
-                        }
-
-                        //allow transfer member zone custom property
-                        IReadOnlyCollection<NetworkAccessControl> allowTransferACL = GetAllowTransferProperty(memberZoneDomain);
-                        if (allowTransferACL.Count > 0)
-                        {
-                            memberApexZone.ZoneTransfer = GetZoneTransferType(allowTransferACL);
-
-                            switch (memberApexZone.ZoneTransfer)
-                            {
-                                case AuthZoneTransfer.UseSpecifiedNetworkACL:
-                                    memberApexZone.ZoneTransferNetworkACL = allowTransferACL;
-                                    break;
-
-                                case AuthZoneTransfer.AllowZoneNameServersAndUseSpecifiedNetworkACL:
-                                    memberApexZone.ZoneTransferNetworkACL = GetFilteredACL(allowTransferACL);
-                                    break;
-
-                                default:
-                                    memberApexZone.ZoneTransferNetworkACL = null;
-                                    break;
-                            }
-
-                            //zone tranfer tsig key names member zone custom property
-                            memberApexZone.ZoneTransferTsigKeyNames = GetZoneTransferTsigKeyNamesProperty(memberZoneDomain);
-
-                            memberApexZone.OverrideCatalogZoneTransfer = true;
-                        }
-                        else
-                        {
-                            memberApexZone.OverrideCatalogZoneTransfer = false;
-                            memberApexZone.ZoneTransfer = AuthZoneTransfer.Deny;
-                            memberApexZone.ZoneTransferNetworkACL = null;
-                            memberApexZone.ZoneTransferTsigKeyNames = null;
-                        }
-                    }
-
-                    _dnsServer.AuthZoneManager.SaveZoneFile(memberApexZone.Name);
                 }
             }
+        }
+
+        private void UpdateSingleMemberZoneCustomProperties(ApexZone memberApexZone, string zoneName, string memberZoneDomain, bool applyChangeOfOwnership = true)
+        {
+            //apply ACL/primary properties while still owned here; pending coo only delays migration (RFC 9432 §4.3.1)
+            ApplyMemberZoneCustomProperties(memberApexZone, zoneName, memberZoneDomain);
+
+            //change of ownership property
+            if (applyChangeOfOwnership)
+            {
+                string newCatalogZoneName = GetChangeOfOwnershipProperty(memberZoneDomain);
+                //self-referential coo is a no-op
+                if ((newCatalogZoneName is not null) && !_name.Equals(newCatalogZoneName, StringComparison.OrdinalIgnoreCase))
+                {
+                    ApexZone catalogApexZone = _dnsServer.AuthZoneManager.GetApexZone(newCatalogZoneName);
+                    if (catalogApexZone is SecondaryCatalogZone secondaryCatalogZone)
+                    {
+                        //RFC 9432 §5.6: migrate only once the member appears in the new catalog
+                        if (secondaryCatalogZone._membersIndex.TryGetValue(zoneName, out string newMemberZoneDomain))
+                        {
+                            MigrateMemberToCatalog(memberApexZone, zoneName, memberZoneDomain, secondaryCatalogZone, newMemberZoneDomain);
+                            return;
+                        }
+                    }
+
+                    //wait for new catalog membership — properties already applied above
+                    return;
+                }
+            }
+        }
+
+        private static string GetCatalogUniqueLabel(string memberZoneDomain)
+        {
+            int zonesMarker = memberZoneDomain.IndexOf(".zones.", StringComparison.OrdinalIgnoreCase);
+            return zonesMarker > 0 ? memberZoneDomain.Substring(0, zonesMarker) : memberZoneDomain;
+        }
+
+        private void MigrateMemberToCatalog(ApexZone memberApexZone, string zoneName, string oldMemberZoneDomain, SecondaryCatalogZone newCatalog, string newMemberZoneDomain)
+        {
+            //RFC 9432 §4.3.1 / §5.6: differing unique labels (not catalog suffixes) require a full state reset
+            bool labelChanged = !GetCatalogUniqueLabel(oldMemberZoneDomain).Equals(GetCatalogUniqueLabel(newMemberZoneDomain), StringComparison.OrdinalIgnoreCase);
+            if (labelChanged)
+            {
+                DeleteMemberZone(memberApexZone);
+                //new catalog already indexes the member; refresh will recreate under the new unique label
+                newCatalog.RequestMemberProvisionRetry();
+                return;
+            }
+
+            memberApexZone.CatalogZoneName = newCatalog._name;
+            try
+            {
+                newCatalog.UpdateSingleMemberZoneCustomProperties(memberApexZone, zoneName, newMemberZoneDomain, applyChangeOfOwnership: false);
+            }
+            catch (Exception ex)
+            {
+                _dnsServer.LogManager.Write("Secondary Catalog zone '" + newCatalog.ToString() + "' failed to apply properties after coo migration of '" + zoneName + "'.", ex);
+            }
+        }
+
+        private void ApplyMemberZoneCustomProperties(ApexZone memberApexZone, string zoneName, string memberZoneDomain)
+        {
+            //allow query member zone custom property (stub QueryAccess is fixed — skip to avoid aborting later property sync)
+            if (memberApexZone is not StubZone)
+            {
+                IReadOnlyCollection<NetworkAccessControl> allowQueryACL = GetAllowQueryProperty(memberZoneDomain);
+                if (allowQueryACL.Count > 0)
+                {
+                    AuthZoneQueryAccess queryAccess = GetQueryAccessType(allowQueryACL);
+
+                    //Secondary Forwarder rejects zone-NS query ACL types — skip rather than abort property sync / SaveZoneFile
+                    if ((memberApexZone is SecondaryForwarderZone) &&
+                        ((queryAccess == AuthZoneQueryAccess.AllowOnlyZoneNameServers) || (queryAccess == AuthZoneQueryAccess.AllowZoneNameServersAndUseSpecifiedNetworkACL)))
+                    {
+                        _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' skipped unsupported allow-query option '" + queryAccess + "' for forwarder member '" + zoneName + "'.");
+                    }
+                    else
+                    {
+                        memberApexZone.QueryAccess = queryAccess;
+
+                        switch (memberApexZone.QueryAccess)
+                        {
+                            case AuthZoneQueryAccess.UseSpecifiedNetworkACL:
+                                memberApexZone.QueryAccessNetworkACL = allowQueryACL;
+                                break;
+
+                            case AuthZoneQueryAccess.AllowZoneNameServersAndUseSpecifiedNetworkACL:
+                                memberApexZone.QueryAccessNetworkACL = GetFilteredACL(allowQueryACL);
+                                break;
+
+                            default:
+                                memberApexZone.QueryAccessNetworkACL = null;
+                                break;
+                        }
+
+                        memberApexZone.OverrideCatalogQueryAccess = true;
+                    }
+                }
+                else
+                {
+                    memberApexZone.OverrideCatalogQueryAccess = false;
+                    memberApexZone.QueryAccess = AuthZoneQueryAccess.Allow;
+                    memberApexZone.QueryAccessNetworkACL = null;
+                }
+            }
+
+            if (memberApexZone is StubZone stubZone)
+            {
+                //primary addresses property — stub queries use UDP/53; present-but-unusable must not clear existing primaries
+                if (TryGetPrimaryAddressesProperty(memberZoneDomain, out IReadOnlyList<NameServerAddress> stubPrimaries))
+                {
+                    if (stubPrimaries.Count > 0)
+                        stubZone.PrimaryNameServerAddresses = StubZone.NormalizePrimaryNameServerAddresses(stubPrimaries, _dnsServer.AllowInsecureDohUpstreams);
+                    else
+                        _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' left stub member '" + zoneName + "' primaries unchanged: primary-addresses.ext is unusable.");
+                }
+            }
+            else if (memberApexZone is SecondaryForwarderZone)
+            {
+                //do nothing
+            }
+            else if (memberApexZone is SecondaryZone secondaryZone)
+            {
+                AuthZoneType zoneType = GetZoneTypeProperty(memberZoneDomain);
+                if (zoneType == AuthZoneType.Secondary)
+                {
+                    if (TryGetPrimaryAddressesProperty(memberZoneDomain, out IReadOnlyList<NameServerAddress> secondaryPrimaries))
+                    {
+                        if (secondaryPrimaries.Count > 0)
+                            secondaryZone.PrimaryNameServerAddresses = secondaryPrimaries;
+                        else
+                            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' left secondary member '" + zoneName + "' primaries unchanged: primary-addresses.ext is unusable.");
+                    }
+                    else
+                    {
+                        secondaryZone.PrimaryNameServerAddresses = null;
+                    }
+
+                    secondaryZone.PrimaryZoneTransferProtocol = GetPrimaryZoneTransferProtocolProperty(memberZoneDomain);
+                    secondaryZone.PrimaryZoneTransferTsigKeyName = GetPrimaryZoneTransferTsigKeyNameProperty(memberZoneDomain);
+                    secondaryZone.ValidateZone = GetZoneMdValidationProperty(memberZoneDomain);
+                    secondaryZone.OverrideCatalogPrimaryNameServers = true; //match create path
+                }
+                else
+                {
+                    //primaries property
+                    List<Tuple<IPAddress, string>> primaries = GetPrimariesProperty(memberZoneDomain);
+                    if (primaries.Count == 0)
+                        primaries = GetPrimariesProperty(_name);
+
+                    if (primaries.Count > 0)
+                    {
+                        List<NameServerAddress> primaryNameServerAddresses = new List<NameServerAddress>();
+                        string primaryZoneTransferTsigKeyName = SelectCatalogPrimaryTsigKeyName(primaries);
+
+                        DnsTransportProtocol catalogTransferProtocol = PrimaryZoneTransferProtocol;
+
+                        foreach (Tuple<IPAddress, string> primaryNameServer in primaries)
+                        {
+                            if (string.Equals(primaryNameServer.Item2, primaryZoneTransferTsigKeyName, StringComparison.OrdinalIgnoreCase))
+                                primaryNameServerAddresses.Add(new NameServerAddress(primaryNameServer.Item1, catalogTransferProtocol));
+                        }
+
+                        secondaryZone.PrimaryNameServerAddresses = primaryNameServerAddresses;
+                        secondaryZone.PrimaryZoneTransferProtocol = catalogTransferProtocol;
+                        secondaryZone.PrimaryZoneTransferTsigKeyName = primaryZoneTransferTsigKeyName;
+                        secondaryZone.OverrideCatalogPrimaryNameServers = true;
+                    }
+                    else
+                    {
+                        secondaryZone.OverrideCatalogPrimaryNameServers = false;
+                        secondaryZone.PrimaryNameServerAddresses = null;
+                        secondaryZone.PrimaryZoneTransferProtocol = DnsTransportProtocol.Tcp;
+                        secondaryZone.PrimaryZoneTransferTsigKeyName = null;
+                    }
+                }
+
+                //allow transfer member zone custom property
+                IReadOnlyCollection<NetworkAccessControl> allowTransferACL = GetAllowTransferProperty(memberZoneDomain);
+                if (allowTransferACL.Count > 0)
+                {
+                    memberApexZone.ZoneTransfer = GetZoneTransferType(allowTransferACL);
+
+                    switch (memberApexZone.ZoneTransfer)
+                    {
+                        case AuthZoneTransfer.UseSpecifiedNetworkACL:
+                            memberApexZone.ZoneTransferNetworkACL = allowTransferACL;
+                            break;
+
+                        case AuthZoneTransfer.AllowZoneNameServersAndUseSpecifiedNetworkACL:
+                            memberApexZone.ZoneTransferNetworkACL = GetFilteredACL(allowTransferACL);
+                            break;
+
+                        default:
+                            memberApexZone.ZoneTransferNetworkACL = null;
+                            break;
+                    }
+
+                    //zone tranfer tsig key names member zone custom property
+                    memberApexZone.ZoneTransferTsigKeyNames = GetZoneTransferTsigKeyNamesProperty(memberZoneDomain);
+
+                    memberApexZone.OverrideCatalogZoneTransfer = true;
+                }
+                else
+                {
+                    memberApexZone.OverrideCatalogZoneTransfer = false;
+                    memberApexZone.ZoneTransfer = AuthZoneTransfer.Deny;
+                    memberApexZone.ZoneTransferNetworkACL = null;
+                    memberApexZone.ZoneTransferTsigKeyNames = null;
+                }
+            }
+
+            _dnsServer.AuthZoneManager.SaveZoneFile(memberApexZone.Name);
         }
 
         internal void NotifyMemberZoneRemoved(AuthZoneInfo zoneInfo)
@@ -799,33 +1186,47 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
-        //RFC 9432: unsupported catalog version must not leave provisioned members stranded against unusable catalog data
-        async Task RejectUnsupportedCatalogVersionAsync()
+        private enum CatalogVersionStatus
         {
-            _dnsServer.LogManager.Write("Failed to provision Secondary Catalog zone '" + ToString() + "': catalog version not supported.");
+            Valid,
+            MissingOrBroken,
+            Unsupported
+        }
 
-            if (_membersIndex.Count == 0)
-                return;
+        private static bool IsPermanentMemberProvisionFailure(Exception ex)
+        {
+            //invalid names / path chars / argument issues will not heal on retry
+            return (ex is ArgumentException) || (ex is FormatException) || (ex is DnsWebServiceException) || (ex is DnsServerException);
+        }
 
-            Dictionary<string, object> membersToRemove = new Dictionary<string, object>();
-            foreach (string memberName in _membersIndex.Keys)
-                membersToRemove.Add(memberName, null);
-
-            await AddAndRemoveMemberZonesAsync(membersToRemove, new Dictionary<string, string>());
-            _membersIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private void FreezeCatalogMembership(string reason)
+        {
+            //RFC 9432 §5.1: keep provisioned members; force full reconcile once the catalog is valid again
+            _catalogReconcileRequired = true;
+            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' has a " + reason + "; freezing provisioned members.");
             _dnsServer.AuthZoneManager.SaveZoneFile(_name);
+        }
+
+        private CatalogVersionStatus GetCatalogVersionStatus(out string version)
+        {
+            version = null;
+            string domain = "version." + _name;
+
+            IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
+            //RFC 9432 §4.2.1: multi-RR or missing version denotes a broken catalog
+            if (records.Count != 1)
+                return CatalogVersionStatus.MissingOrBroken;
+
+            version = (records[0].RDATA as DnsTXTRecordData).GetText();
+            if (version.Equals("2", StringComparison.OrdinalIgnoreCase))
+                return CatalogVersionStatus.Valid;
+
+            return CatalogVersionStatus.Unsupported;
         }
 
         private string GetVersion()
         {
-            string domain = "version." + _name;
-
-            IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
-            if (records.Count > 0)
-                return (records[0].RDATA as DnsTXTRecordData).GetText();
-
-            return null;
-
+            return GetCatalogVersionStatus(out string version) == CatalogVersionStatus.Valid ? version : null;
         }
 
         internal Task ApplyCatalogAfterZoneTransferAsync()
@@ -843,12 +1244,115 @@ namespace DnsServerCore.Dns.Zones
             _membersIndex = new Dictionary<string, string>(members, StringComparer.OrdinalIgnoreCase);
         }
 
+        private void QueueMemberPropertyUpdateFromHistory(IReadOnlyList<DnsResourceRecord> historyRecords, int i, string[] labels, Dictionary<string, string> membersToUpdate)
+        {
+            string memberZoneDomain = labels[1] + "." + labels[0] + "." + _name;
+            DnsResourceRecord prevHistoryRecord = historyRecords[i - 1];
+
+            if (prevHistoryRecord.Name.Equals(memberZoneDomain, StringComparison.OrdinalIgnoreCase) || prevHistoryRecord.Name.EndsWith("." + memberZoneDomain, StringComparison.OrdinalIgnoreCase))
+                return; //skip since its same member zone's custom property
+
+            IReadOnlyList<DnsResourceRecord> ptrRecords = _dnsServer.AuthZoneManager.GetRecords(_name, memberZoneDomain, DnsResourceRecordType.PTR);
+            if (ptrRecords.Count > 0)
+                membersToUpdate.TryAdd((ptrRecords[0].RDATA as DnsPTRRecordData).Domain.ToLowerInvariant(), memberZoneDomain);
+        }
+
+        private bool TryAdoptMemberFromChangeOfOwnership(ApexZone memberApexZone, string zoneName, string memberZoneDomain)
+        {
+            string ownerCatalogName = memberApexZone.CatalogZoneName;
+            if (string.IsNullOrEmpty(ownerCatalogName))
+                return false;
+
+            ApexZone ownerApex = _dnsServer.AuthZoneManager.GetApexZone(ownerCatalogName);
+            if (ownerApex is not SecondaryCatalogZone ownerCatalog)
+                return false;
+
+            //owner must still list the member and publish coo pointing at this catalog
+            if (!ownerCatalog._membersIndex.TryGetValue(zoneName, out string ownerMemberDomain))
+                return false;
+
+            string cooTarget = ownerCatalog.GetChangeOfOwnershipProperty(ownerMemberDomain);
+            if ((cooTarget is null) || !_name.Equals(cooTarget, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            ownerCatalog.MigrateMemberToCatalog(memberApexZone, zoneName, ownerMemberDomain, this, memberZoneDomain);
+
+            _dnsServer.LogManager.Write("Secondary Catalog zone '" + ToString() + "' adopted member zone '" + zoneName + "' from catalog '" + ownerCatalogName + "' via change of ownership.");
+            return true;
+        }
+
+        private bool TryHandOffMemberInsteadOfDelete(ApexZone memberApexZone, string zoneName)
+        {
+            //prefer an explicit coo target that already indexes the member
+            string ownerMemberDomain = null;
+            if (_membersIndex.TryGetValue(zoneName, out string indexedDomain))
+                ownerMemberDomain = indexedDomain;
+
+            string cooTarget = ownerMemberDomain is null ? null : GetChangeOfOwnershipProperty(ownerMemberDomain);
+            if ((cooTarget is not null) && !_name.Equals(cooTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                ApexZone targetApex = _dnsServer.AuthZoneManager.GetApexZone(cooTarget);
+                if ((targetApex is SecondaryCatalogZone targetCatalog) && targetCatalog._membersIndex.TryGetValue(zoneName, out string targetMemberDomain))
+                {
+                    MigrateMemberToCatalog(memberApexZone, zoneName, ownerMemberDomain ?? targetMemberDomain, targetCatalog, targetMemberDomain);
+                    return true;
+                }
+            }
+
+            //RFC 9432 §5.3 / §5.6: without an explicit coo target, do not hand off to a peer that merely indexes the name
+            return false;
+        }
+
+        //RFC 9432 §4.1 / §4.3.1 / §5.1: multi-PTR membership or multi-RR coo → freeze
+        private bool IsCatalogMembershipBroken()
+        {
+            if (!TryBuildCatalogMembersIndex(_dnsServer, out Dictionary<string, string> membersIndex))
+                return true;
+
+            foreach (KeyValuePair<string, string> memberEntry in membersIndex)
+            {
+                IReadOnlyList<DnsResourceRecord> cooRecords = _dnsServer.AuthZoneManager.GetRecords(_name, "coo." + memberEntry.Value, DnsResourceRecordType.PTR);
+                if (cooRecords.Count > 1)
+                    return true;
+            }
+
+            return false;
+        }
+
+        //PTR index vs locally provisioned catalog members diverged (e.g. freeze skipped provision across restart)
+        private bool HasCatalogProvisionDivergence()
+        {
+            foreach (KeyValuePair<string, string> memberEntry in _membersIndex)
+            {
+                ApexZone apexZone = _dnsServer.AuthZoneManager.GetApexZone(memberEntry.Key);
+                if ((apexZone is null) || !_name.Equals(apexZone.CatalogZoneName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            foreach (AuthZoneInfo zoneInfo in _dnsServer.AuthZoneManager.GetAllZones())
+            {
+                if (zoneInfo.ApexZone is null)
+                    continue;
+
+                if (!_name.Equals(zoneInfo.ApexZone.CatalogZoneName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (ReferenceEquals(zoneInfo.ApexZone, this))
+                    continue;
+
+                if (!_membersIndex.ContainsKey(zoneInfo.Name.ToLowerInvariant()))
+                    return true;
+            }
+
+            return false;
+        }
+
         private string GetChangeOfOwnershipProperty(string memberZoneDomain)
         {
             string domain = "coo." + memberZoneDomain;
 
             IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.PTR);
-            if (records.Count > 0)
+            if (records.Count == 1)
                 return (records[0].RDATA as DnsPTRRecordData).Domain;
 
             return null;
@@ -860,7 +1364,24 @@ namespace DnsServerCore.Dns.Zones
 
             IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
             if (records.Count > 0)
-                return Enum.Parse<AuthZoneType>((records[0].RDATA as DnsTXTRecordData).GetText(), true);
+                return ParseCatalogMemberZoneType((records[0].RDATA as DnsTXTRecordData).GetText());
+
+            return AuthZoneType.Primary;
+        }
+
+        internal static AuthZoneType ParseCatalogMemberZoneType(string text)
+        {
+            if (Enum.TryParse(text, true, out AuthZoneType zoneType))
+            {
+                switch (zoneType)
+                {
+                    case AuthZoneType.Primary:
+                    case AuthZoneType.Secondary:
+                    case AuthZoneType.Stub:
+                    case AuthZoneType.Forwarder:
+                        return zoneType;
+                }
+            }
 
             return AuthZoneType.Primary;
         }
@@ -932,15 +1453,34 @@ namespace DnsServerCore.Dns.Zones
             return primaries;
         }
 
-        private IReadOnlyList<NameServerAddress> GetPrimaryAddressesProperty(string memberZoneDomain)
+        //true when primary-addresses.ext is present (even if every address soft-skipped / unusable)
+        private bool TryGetPrimaryAddressesProperty(string memberZoneDomain, out IReadOnlyList<NameServerAddress> nameServers)
         {
             string domain = "primary-addresses.ext." + memberZoneDomain;
 
             IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
-            if (records.Count > 0)
-                return (records[0].RDATA as DnsTXTRecordData).GetCharacterStrings().Convert(NameServerAddress.Parse);
+            if (records.Count == 0)
+            {
+                nameServers = null;
+                return false;
+            }
 
-            return [];
+            List<NameServerAddress> parsed = new List<NameServerAddress>();
+
+            foreach (string address in (records[0].RDATA as DnsTXTRecordData).GetCharacterStrings())
+            {
+                try
+                {
+                    parsed.Add(NameServerAddress.Parse(address, _dnsServer.AllowInsecureDohUpstreams));
+                }
+                catch (ArgumentException)
+                {
+                    //cleartext DoH rejected by policy; soft-skip
+                }
+            }
+
+            nameServers = parsed;
+            return true;
         }
 
         private DnsTransportProtocol GetPrimaryZoneTransferProtocolProperty(string memberZoneDomain)
@@ -949,7 +1489,19 @@ namespace DnsServerCore.Dns.Zones
 
             IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
             if (records.Count > 0)
-                return Enum.Parse<DnsTransportProtocol>(Encoding.UTF8.GetString((records[0].RDATA as DnsTXTRecordData).CharacterStrings[0]), true);
+            {
+                string text = (records[0].RDATA as DnsTXTRecordData).GetText();
+                if (!string.IsNullOrWhiteSpace(text) && Enum.TryParse(text, true, out DnsTransportProtocol protocol) && Enum.IsDefined(protocol))
+                {
+                    switch (protocol)
+                    {
+                        case DnsTransportProtocol.Tcp:
+                        case DnsTransportProtocol.Tls:
+                        case DnsTransportProtocol.Quic:
+                            return protocol;
+                    }
+                }
+            }
 
             return DnsTransportProtocol.Tcp;
         }
@@ -971,7 +1523,11 @@ namespace DnsServerCore.Dns.Zones
 
             IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
             if (records.Count > 0)
-                return bool.Parse(Encoding.UTF8.GetString((records[0].RDATA as DnsTXTRecordData).CharacterStrings[0]));
+            {
+                string text = (records[0].RDATA as DnsTXTRecordData).GetText();
+                if (bool.TryParse(text, out bool validateZone))
+                    return validateZone;
+            }
 
             return false;
         }
@@ -999,11 +1555,23 @@ namespace DnsServerCore.Dns.Zones
 
         private string GetGroupProperty(string memberZoneDomain)
         {
+            //Technitium extension owner; RFC 9432 §4.4.2 standard owner as fallback for interop
             string domain = "group.ext." + memberZoneDomain;
 
             IReadOnlyList<DnsResourceRecord> records = _dnsServer.AuthZoneManager.GetRecords(_name, domain, DnsResourceRecordType.TXT);
             if (records.Count > 0)
                 return (records[0].RDATA as DnsTXTRecordData).GetText().ToLowerInvariant();
+
+            //group.<unique-label>.zones.<catalog>
+            int zonesMarker = memberZoneDomain.IndexOf(".zones.", StringComparison.OrdinalIgnoreCase);
+            if (zonesMarker > 0)
+            {
+                string uniqueLabel = memberZoneDomain.Substring(0, zonesMarker);
+                string rfcDomain = "group." + uniqueLabel + ".zones." + _name;
+                records = _dnsServer.AuthZoneManager.GetRecords(_name, rfcDomain, DnsResourceRecordType.TXT);
+                if (records.Count > 0)
+                    return (records[0].RDATA as DnsTXTRecordData).GetText().ToLowerInvariant();
+            }
 
             return null;
         }
@@ -1063,7 +1631,7 @@ namespace DnsServerCore.Dns.Zones
             if ((acl.Count > 1) && acl.Contains(_allowZoneNameServersAndUseSpecifiedNetworkACL))
                 return AuthZoneTransfer.AllowZoneNameServersAndUseSpecifiedNetworkACL;
 
-            if (acl.HasSameItems(_denyACL))
+            if (acl.HasSameItems(_zoneTransferDenyACL))
                 return AuthZoneTransfer.Deny;
 
             return AuthZoneTransfer.UseSpecifiedNetworkACL;

@@ -21,6 +21,7 @@ using DnsServerCore.Dns.ResourceRecords;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -420,22 +421,68 @@ namespace DnsServerCore.Dns.Zones
                 client.Proxy = _dnsServer.Proxy;
                 client.Timeout = NOTIFY_TIMEOUT;
                 client.Retries = NOTIFY_RETRIES;
+                client.AllowPrivateNameServers = _dnsServer.AllowPrivateNameServers;
 
                 DnsDatagram notifyRequest = new DnsDatagram(0, false, DnsOpcode.Notify, true, false, false, false, false, false, DnsResponseCode.NoError, new DnsQuestionRecord[] { new DnsQuestionRecord(_name, DnsResourceRecordType.SOA, DnsClass.IN) }, _entries[DnsResourceRecordType.SOA]);
 
-                if ((_zoneTransferTsigKeyNames is not null) && (_dnsServer.TsigKeys is not null))
+                TsigKey notifyKey = null;
+
+                //NOTIFY destinations use OverrideCatalogNotify; signing keys follow OverrideCatalogZoneTransfer (same as XFR ACL)
+                IReadOnlySet<string> notifyTsigKeyNames = _zoneTransferTsigKeyNames;
+                if ((CatalogZone is not null) && !OverrideCatalogZoneTransfer)
+                    notifyTsigKeyNames = CatalogZone.ZoneTransferTsigKeyNames;
+                else if ((SecondaryCatalogZone is not null) && !OverrideCatalogZoneTransfer)
+                    notifyTsigKeyNames = SecondaryCatalogZone.ZoneTransferTsigKeyNames;
+
+                List<TsigKey> notifyKeys = null;
+                if ((notifyTsigKeyNames is not null) && (_dnsServer.TsigKeys is not null))
                 {
-                    foreach (string keyName in _zoneTransferTsigKeyNames)
+                    notifyKeys = new List<TsigKey>();
+                    foreach (string keyName in notifyTsigKeyNames.OrderBy(name => name, StringComparer.OrdinalIgnoreCase))
                     {
-                        if (_dnsServer.TsigKeys.TryGetValue(keyName, out TsigKey key))
-                        {
-                            notifyRequest = notifyRequest.SignRequest(key, 300);
-                            break;
-                        }
+                        if (_dnsServer.TsigKeys.TryGetValue(keyName.ToLowerInvariant(), out TsigKey key))
+                            notifyKeys.Add(key);
                     }
                 }
 
-                DnsDatagram response = await client.RawResolveAsync(notifyRequest);
+                //RFC 8945 §4.2 / §5.3: when the NOTIFY request is TSIG-signed, verify the signed response.
+                //Try each XFR ACL key — alphabetical-first may not match the secondary's PrimaryZoneTransferTsigKeyName.
+                DnsDatagram response;
+                if ((notifyKeys is null) || (notifyKeys.Count == 0))
+                {
+                    response = await client.RawResolveAsync(notifyRequest);
+                }
+                else
+                {
+                    response = null;
+                    for (int i = 0; i < notifyKeys.Count; i++)
+                    {
+                        notifyKey = notifyKeys[i];
+                        try
+                        {
+                            response = await client.TsigResolveAsync(notifyRequest, notifyKey, 300);
+                        }
+                        catch (DnsClientTsigRequestFailedException)
+                        {
+                            //wrong key / BADKEY — try the next ACL key
+                            continue;
+                        }
+                        catch (DnsClientTsigResponseVerificationException)
+                        {
+                            continue;
+                        }
+
+                        if ((response.RCODE == DnsResponseCode.NoError) || (response.RCODE == DnsResponseCode.NotImplemented))
+                            break;
+
+                        //NotAuth covers BADKEY/BADSIG/wrong-key TSIG rejection from the secondary
+                        if (response.RCODE != DnsResponseCode.NotAuth)
+                            break;
+                    }
+
+                    if (response is null)
+                        throw new DnsClientException("DNS Server failed to notify name server '" + nameServerHost + "' with any configured TSIG key for zone: " + ToString());
+                }
 
                 switch (response.RCODE)
                 {
@@ -1245,7 +1292,7 @@ namespace DnsServerCore.Dns.Zones
 
         #region name server address resolution
 
-        public async Task<IReadOnlyList<NameServerAddress>> GetResolvedPrimaryNameServerAddressesAsync()
+        public async Task<IReadOnlyList<NameServerAddress>> GetResolvedPrimaryNameServerAddressesAsync(bool forOutboundConnection = false)
         {
             IReadOnlyList<NameServerAddress> primaryNameServers;
 
@@ -1257,7 +1304,7 @@ namespace DnsServerCore.Dns.Zones
                 primaryNameServers = null;
 
             if (primaryNameServers is not null)
-                return await GetResolvedNameServerAddressesAsync(primaryNameServers);
+                return await GetResolvedNameServerAddressesAsync(primaryNameServers, forOutboundConnection);
 
             DnsResourceRecord soaRecord = _entries[DnsResourceRecordType.SOA][0];
             string primaryNameServer = (soaRecord.RDATA as DnsSOARecordData).PrimaryNameServer;
@@ -1273,15 +1320,15 @@ namespace DnsServerCore.Dns.Zones
                 if (primaryNameServer.Equals((nsRecord.RDATA as DnsNSRecordData).NameServer, StringComparison.OrdinalIgnoreCase))
                 {
                     //found primary NS
-                    await ResolveNameServerAddressesAsync(nsRecord, nameServers);
+                    await ResolveNameServerAddressesAsync(nsRecord, nameServers, forOutboundConnection);
                     break;
                 }
             }
 
             if (nameServers.Count < 1)
-                await ResolveNameServerAddressesAsync(primaryNameServer, 53, DnsTransportProtocol.Udp, nameServers);
+                await ResolveNameServerAddressesAsync(primaryNameServer, 53, DnsTransportProtocol.Udp, nameServers, forOutboundConnection);
 
-            return nameServers;
+            return FilterPrivateNameServersIfNeeded(nameServers, forOutboundConnection);
         }
 
         public async Task<IReadOnlyList<NameServerAddress>> GetResolvedSecondaryNameServerAddressesAsync()
@@ -1323,26 +1370,37 @@ namespace DnsServerCore.Dns.Zones
             return nameServers;
         }
 
-        public async Task<IReadOnlyList<NameServerAddress>> GetResolvedNameServerAddressesAsync(IReadOnlyList<NameServerAddress> nameServers)
+        public async Task<IReadOnlyList<NameServerAddress>> GetResolvedNameServerAddressesAsync(IReadOnlyList<NameServerAddress> nameServers, bool forOutboundConnection = false)
         {
+            if (nameServers is null)
+                return [];
+
             List<NameServerAddress> resolvedNameServers = new List<NameServerAddress>(nameServers.Count * 2);
-            List<Task> resolverTasks = new List<Task>(nameServers.Count);
+            List<Task<List<NameServerAddress>>> resolverTasks = new List<Task<List<NameServerAddress>>>(nameServers.Count);
 
             foreach (NameServerAddress nameServer in nameServers)
             {
                 if (nameServer.IsIPEndPointStale)
-                    resolverTasks.Add(ResolveNameServerAddressesAsync(nameServer.Host, nameServer.Port, nameServer.Protocol, resolvedNameServers));
+                {
+                    resolverTasks.Add(ResolveNameServerAddressesAsync(nameServer.Host, nameServer.Port, nameServer.Protocol, forOutboundConnection));
+                }
                 else
+                {
                     resolvedNameServers.Add(nameServer);
+                }
             }
 
-            await Task.WhenAll(resolverTasks);
+            foreach (List<NameServerAddress> resolved in await Task.WhenAll(resolverTasks))
+                resolvedNameServers.AddRange(resolved);
 
-            return resolvedNameServers;
+            return FilterPrivateNameServersIfNeeded(resolvedNameServers, forOutboundConnection);
         }
 
-        private async Task ResolveNameServerAddressesAsync(string nsDomain, int port, DnsTransportProtocol protocol, List<NameServerAddress> outNameServers, CancellationToken cancellationToken = default)
+        private async Task<List<NameServerAddress>> ResolveNameServerAddressesAsync(string nsDomain, int port, DnsTransportProtocol protocol, bool forOutboundConnection = false, CancellationToken cancellationToken = default)
         {
+            List<NameServerAddress> outNameServers = new List<NameServerAddress>(2);
+
+            //NOTIFY / ACL identity keeps private answers; outbound refresh/XFR applies the recursive private-NS filter
             try
             {
                 DnsDatagram response = await _dnsServer.DirectQueryAsync(new DnsQuestionRecord(nsDomain, DnsResourceRecordType.A, DnsClass.IN), cancellationToken: cancellationToken);
@@ -1375,9 +1433,16 @@ namespace DnsServerCore.Dns.Zones
                     _dnsServer.ResolverLogManager?.Write(ex);
                 }
             }
+
+            return FilterPrivateNameServersIfNeeded(outNameServers, forOutboundConnection);
         }
 
-        private Task ResolveNameServerAddressesAsync(DnsResourceRecord nsRecord, List<NameServerAddress> outNameServers)
+        private async Task ResolveNameServerAddressesAsync(string nsDomain, int port, DnsTransportProtocol protocol, List<NameServerAddress> outNameServers, bool forOutboundConnection = false, CancellationToken cancellationToken = default)
+        {
+            outNameServers.AddRange(await ResolveNameServerAddressesAsync(nsDomain, port, protocol, forOutboundConnection, cancellationToken));
+        }
+
+        private Task ResolveNameServerAddressesAsync(DnsResourceRecord nsRecord, List<NameServerAddress> outNameServers, bool forOutboundConnection = false)
         {
             string nsDomain = (nsRecord.RDATA as DnsNSRecordData).NameServer;
 
@@ -1404,8 +1469,25 @@ namespace DnsServerCore.Dns.Zones
             }
             else
             {
-                return ResolveNameServerAddressesAsync(nsDomain, 53, DnsTransportProtocol.Udp, outNameServers);
+                return ResolveNameServerAddressesAsync(nsDomain, 53, DnsTransportProtocol.Udp, outNameServers, forOutboundConnection);
             }
+        }
+
+        private List<NameServerAddress> FilterPrivateNameServersIfNeeded(List<NameServerAddress> nameServers, bool forOutboundConnection)
+        {
+            if (!forOutboundConnection || _dnsServer.AllowPrivateNameServers || (nameServers.Count == 0))
+                return nameServers;
+
+            List<NameServerAddress> filtered = new List<NameServerAddress>(nameServers.Count);
+            foreach (NameServerAddress nameServer in nameServers)
+            {
+                if ((nameServer.IPEndPoint is not null) && NetUtilities.IsPrivateIP(nameServer.IPEndPoint.Address))
+                    continue;
+
+                filtered.Add(nameServer);
+            }
+
+            return filtered;
         }
 
         #endregion

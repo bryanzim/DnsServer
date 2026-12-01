@@ -298,6 +298,37 @@ namespace DnsServerCore.Dns.ZoneManagers
             }
         }
 
+        private void FlushZoneFileBeforeConversion(string zoneName)
+        {
+            zoneName = zoneName.ToLowerInvariant();
+
+            lock (_saveLock)
+            {
+                _pendingSaveZones.Remove(zoneName);
+                SaveZoneFileInternal(zoneName);
+            }
+        }
+
+        private void ClearPendingZoneSave(string zoneName, string tmpZoneFile)
+        {
+            zoneName = zoneName.ToLowerInvariant();
+
+            lock (_saveLock)
+            {
+                _pendingSaveZones.Remove(zoneName);
+            }
+
+            try
+            {
+                if (File.Exists(tmpZoneFile))
+                    File.Delete(tmpZoneFile);
+            }
+            catch (Exception ex)
+            {
+                _dnsServer.LogManager.Write(ex);
+            }
+        }
+
         private static uint GetMinExpiryTtlFor(IReadOnlyList<DnsResourceRecord> records)
         {
             uint minExpiryTtl = 0u;
@@ -462,8 +493,15 @@ namespace DnsServerCore.Dns.ZoneManagers
                         SOARecordInfo soaInfo = soaRecord.GetAuthSOARecordInfo();
                         if (soaInfo.Version == 1)
                         {
-                            secondary.PrimaryNameServerAddresses = soaInfo.PrimaryNameServers;
-                            secondary.PrimaryZoneTransferProtocol = soaInfo.ZoneTransferProtocol;
+                            secondary.PrimaryNameServerAddresses = DnsServer.NormalizeNameServerAddresses(soaInfo.PrimaryNameServers, _dnsServer.AllowInsecureDohUpstreams);
+                            try
+                            {
+                                secondary.PrimaryZoneTransferProtocol = soaInfo.ZoneTransferProtocol;
+                            }
+                            catch (NotSupportedException)
+                            {
+                                secondary.PrimaryZoneTransferProtocol = DnsTransportProtocol.Tcp;
+                            }
                             secondary.PrimaryZoneTransferTsigKeyName = soaInfo.TsigKeyName;
                         }
 
@@ -479,7 +517,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                         DnsResourceRecord soaRecord = stub.GetRecords(DnsResourceRecordType.SOA)[0];
                         SOARecordInfo soaInfo = soaRecord.GetAuthSOARecordInfo();
                         if (soaInfo.Version == 1)
-                            stub.PrimaryNameServerAddresses = soaInfo.PrimaryNameServers;
+                            stub.PrimaryNameServerAddresses = StubZone.NormalizePrimaryNameServerAddresses(soaInfo.PrimaryNameServers, _dnsServer.AllowInsecureDohUpstreams);
 
                         stub.TriggerRefresh();
                     }
@@ -518,8 +556,10 @@ namespace DnsServerCore.Dns.ZoneManagers
 
                 case AuthZoneType.SecondaryCatalog:
                     {
-                        (apexZone as SecondaryZone).TriggerRefresh();
-                        (apexZone as SecondaryCatalogZone).BuildMembersIndex();
+                        SecondaryCatalogZone secondaryCatalogZone = apexZone as SecondaryCatalogZone;
+                        secondaryCatalogZone.BuildMembersIndex();
+                        secondaryCatalogZone.EnsureCatalogStateAfterLoad();
+                        secondaryCatalogZone.TriggerRefresh();
                     }
                     break;
             }
@@ -1368,7 +1408,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             if (string.IsNullOrEmpty(primaryNameServerAddresses))
                 primaryNameServers = null;
             else
-                primaryNameServers = primaryNameServerAddresses.Split(NameServerAddress.Parse, ',');
+                primaryNameServers = primaryNameServerAddresses.Split(delegate (string address) { return NameServerAddress.Parse(address, _dnsServer.AllowInsecureDohUpstreams); }, ',');
 
             return CreateSecondaryZoneAsync(zoneName, primaryNameServers, primaryZoneTransferProtocol, primaryZoneTransferTsigKeyName, validateZone, ignoreSoaFailure);
         }
@@ -1410,7 +1450,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             if (string.IsNullOrEmpty(primaryNameServerAddresses))
                 primaryNameServers = null;
             else
-                primaryNameServers = primaryNameServerAddresses.Split(NameServerAddress.Parse, ',');
+                primaryNameServers = primaryNameServerAddresses.Split(delegate (string address) { return NameServerAddress.Parse(address, _dnsServer.AllowInsecureDohUpstreams); }, ',');
 
             return CreateStubZoneAsync(zoneName, primaryNameServers, ignoreSoaFailure);
         }
@@ -1508,7 +1548,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             if (string.IsNullOrEmpty(primaryNameServerAddresses))
                 primaryNameServers = null;
             else
-                primaryNameServers = primaryNameServerAddresses.Split(NameServerAddress.Parse, ',');
+                primaryNameServers = primaryNameServerAddresses.Split(delegate (string address) { return NameServerAddress.Parse(address, _dnsServer.AllowInsecureDohUpstreams); }, ',');
 
             return CreateSecondaryForwarderZone(zoneName, primaryNameServers, primaryZoneTransferProtocol, primaryZoneTransferTsigKeyName);
         }
@@ -1583,7 +1623,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             if (string.IsNullOrEmpty(primaryNameServerAddresses))
                 primaryNameServers = null;
             else
-                primaryNameServers = primaryNameServerAddresses.Split(NameServerAddress.Parse, ',');
+                primaryNameServers = primaryNameServerAddresses.Split(delegate (string address) { return NameServerAddress.Parse(address, _dnsServer.AllowInsecureDohUpstreams); }, ',');
 
             return CreateSecondaryCatalogZone(zoneName, primaryNameServers, primaryZoneTransferProtocol, primaryZoneTransferTsigKeyName);
         }
@@ -1678,10 +1718,9 @@ namespace DnsServerCore.Dns.ZoneManagers
                 {
                     removedApexZone.Dispose();
 
+                    //Equals is by zone name — works even when the caller holds a pre-Create* AuthZoneInfo after ConvertZoneTypeTo
                     _zoneIndex.Remove(zoneInfo);
-
-                    if (zoneInfo.Type == AuthZoneType.Catalog)
-                        _catalogZoneIndex.Remove(zoneInfo);
+                    _catalogZoneIndex.Remove(zoneInfo);
 
                     if (zoneInfo.CatalogZoneName is not null)
                         RemoveCatalogMemberZone(zoneInfo); //remove catalog zone membership
@@ -1888,6 +1927,11 @@ namespace DnsServerCore.Dns.ZoneManagers
                     {
                         case AuthZoneType.Primary:
                         case AuthZoneType.Forwarder:
+                            if ((currentZoneInfo.Type == AuthZoneType.SecondaryCatalog) && (currentZoneInfo.ApexZone is SecondaryCatalogZone secondaryCatalog) && (secondaryCatalog.GetAllMemberZoneNames().Count > 0))
+                                throw new DnsServerException("Cannot convert the zone '" + currentZoneInfo.DisplayName + "' from " + currentZoneInfo.TypeName + " to " + AuthZoneInfo.GetZoneTypeName(newType) + " zone: remove or migrate all member zones first.");
+
+                            break;
+
                         case AuthZoneType.Catalog:
                             break;
 
@@ -1922,8 +1966,23 @@ namespace DnsServerCore.Dns.ZoneManagers
             List<DnsResourceRecord> allRecords = new List<DnsResourceRecord>();
             ListAllZoneRecords(currentZoneInfo.Name, allRecords);
 
+            //Create* queues an early SaveZoneFile of the skeleton; flush in-memory records then snapshot so catch-path reload cannot restore stale/skeleton disk
+            string zoneNameKey = currentZoneInfo.Name.ToLowerInvariant();
+            string zoneFile = Path.Combine(_dnsServer.ConfigFolder, "zones", zoneNameKey + ".zone");
+            string snapshotFile = Path.Combine(_dnsServer.ConfigFolder, "zones", zoneNameKey + ".zone.convertbak");
+            string tmpZoneFile = Path.Combine(_dnsServer.ConfigFolder, "zones", zoneNameKey + ".tmp");
+            bool hasSnapshot = false;
+
             try
             {
+                FlushZoneFileBeforeConversion(zoneNameKey);
+
+                if (File.Exists(zoneFile))
+                {
+                    File.Copy(zoneFile, snapshotFile, true);
+                    hasSnapshot = true;
+                }
+
                 //delete current zone from auth tree
                 DeleteZone(currentZoneInfo, false, true);
 
@@ -2166,20 +2225,44 @@ namespace DnsServerCore.Dns.ZoneManagers
             {
                 _dnsServer.LogManager.Write("DNS Server failed to convert the zone '" + currentZoneInfo.DisplayName + "' from " + currentZoneInfo.TypeName + " to " + AuthZoneInfo.GetZoneTypeName(newType) + " zone.", ex);
 
-                //delete the zone if it was created
-                DeleteZone(currentZoneInfo);
+                //drop any deferred Create* skeleton save before restoring the pre-conversion snapshot
+                ClearPendingZoneSave(zoneNameKey, tmpZoneFile);
 
-                //reload old zone file
-                string zoneFile = Path.Combine(_dnsServer.ConfigFolder, "zones", currentZoneInfo.Name + ".zone");
+                //restore pre-conversion zone file before dropping the live apex (Create* may already have flushed a skeleton)
+                if (hasSnapshot)
+                {
+                    try
+                    {
+                        File.Copy(snapshotFile, zoneFile, true);
+                    }
+                    catch (Exception exSnapshot)
+                    {
+                        _dnsServer.LogManager.Write("DNS Server failed to restore zone file snapshot after conversion failure: " + zoneFile, exSnapshot);
+                    }
+                }
 
+                //remove conversion apex by name and reload under one write lock so catalog-index ghosts cannot linger
                 _zoneIndexLock.EnterWriteLock();
                 try
                 {
+                    if (_root.TryRemove(currentZoneInfo.Name, out ApexZone removedApexZone))
+                    {
+                        removedApexZone.Dispose();
+                        _zoneIndex.Remove(currentZoneInfo);
+                        _catalogZoneIndex.Remove(currentZoneInfo);
+                    }
+
                     using (FileStream fS = new FileStream(zoneFile, FileMode.Open, FileAccess.Read))
                     {
                         AuthZoneInfo zoneInfo = LoadZoneFrom(fS, File.GetLastWriteTimeUtc(fS.SafeFileHandle));
                         _zoneIndex.Add(zoneInfo);
                         _zoneIndex.Sort();
+
+                        if (zoneInfo.Type == AuthZoneType.Catalog)
+                        {
+                            _catalogZoneIndex.Add(zoneInfo);
+                            _catalogZoneIndex.Sort();
+                        }
                     }
 
                     _dnsServer.LogManager.Write("DNS Server successfully loaded zone file: " + zoneFile);
@@ -2195,13 +2278,27 @@ namespace DnsServerCore.Dns.ZoneManagers
 
                 throw;
             }
+            finally
+            {
+                if (hasSnapshot)
+                {
+                    try
+                    {
+                        File.Delete(snapshotFile);
+                    }
+                    catch (Exception ex)
+                    {
+                        _dnsServer.LogManager.Write(ex);
+                    }
+                }
+            }
         }
 
         #endregion
 
         #region catalog member zones
 
-        public void AddCatalogMemberZone(string catalogZoneName, AuthZoneInfo memberZoneInfo, bool ignoreValidationErrors = false)
+        public void AddCatalogMemberZone(string catalogZoneName, AuthZoneInfo memberZoneInfo, bool ignoreValidationErrors = false, string preferredUniqueLabel = null)
         {
             switch (memberZoneInfo.Type)
             {
@@ -2230,7 +2327,7 @@ namespace DnsServerCore.Dns.ZoneManagers
 
                     if (!memberZoneInfo.Disabled)
                     {
-                        catalogZone.AddMemberZone(memberZoneInfo.Name, memberZoneInfo.Type);
+                        catalogZone.AddMemberZone(memberZoneInfo.Name, memberZoneInfo.Type, preferredUniqueLabel);
 
                         //update properties in catalog zone by settings member zone property values again
                         switch (memberZoneInfo.Type)
@@ -2316,18 +2413,32 @@ namespace DnsServerCore.Dns.ZoneManagers
                     if (currentCatalogZoneName is null)
                         throw new DnsServerException("The zone '" + memberZoneInfo.DisplayName + "' is not a member of any Catalog zone.");
 
-                    AddCatalogMemberZone(newCatalogZoneName, memberZoneInfo, true);
+                    if (currentCatalogZoneName.Equals(newCatalogZoneName, StringComparison.OrdinalIgnoreCase))
+                        throw new DnsServerException("The zone '" + memberZoneInfo.DisplayName + "' is already a member of Catalog zone '" + currentCatalogZoneName + "'.");
 
-                    if (!memberZoneInfo.Disabled)
+                    if (_root.GetApexZone(newCatalogZoneName) is not CatalogZone)
+                        throw new DnsServerException("No such Catalog zone was found: " + newCatalogZoneName);
+
+                    //RFC 9432 §4.3.1: keep the unique label when moving between catalogs
+                    string preferredUniqueLabel = null;
+                    if (_root.GetApexZone(currentCatalogZoneName) is CatalogZone oldCatalogForLabel)
+                        preferredUniqueLabel = oldCatalogForLabel.TryGetMemberUniqueLabel(memberZoneInfo.Name);
+
+                    AddCatalogMemberZone(newCatalogZoneName, memberZoneInfo, true, preferredUniqueLabel);
+
+                    //disabled members skip AddMemberZone in AddCatalogMemberZone — COO still needs the new catalog PTR
+                    if (memberZoneInfo.Disabled && (_root.GetApexZone(newCatalogZoneName) is CatalogZone newCatalogZone))
                     {
-                        ApexZone apexZone = _root.GetApexZone(currentCatalogZoneName);
-                        if (apexZone is CatalogZone currentCatalogZone)
-                        {
-                            currentCatalogZone.ChangeMemberZoneOwnership(memberZoneInfo.Name, newCatalogZoneName);
+                        newCatalogZone.AddMemberZone(memberZoneInfo.Name, memberZoneInfo.Type, preferredUniqueLabel);
+                        SaveZoneFile(newCatalogZone.Name);
+                    }
 
-                            //save catalog changes
-                            SaveZoneFile(currentCatalogZone.Name);
-                        }
+                    //publish old-catalog coo only while the member PTR still exists (disable already withdrew it)
+                    ApexZone oldCatalogApex = _root.GetApexZone(currentCatalogZoneName);
+                    if ((oldCatalogApex is CatalogZone currentCatalogZone) && (currentCatalogZone.TryGetMemberUniqueLabel(memberZoneInfo.Name) is not null))
+                    {
+                        currentCatalogZone.ChangeMemberZoneOwnership(memberZoneInfo.Name, newCatalogZoneName);
+                        SaveZoneFile(currentCatalogZone.Name);
                     }
 
                     break;
@@ -3109,6 +3220,10 @@ namespace DnsServerCore.Dns.ZoneManagers
             if (!_root.TryGet(zoneName, out ApexZone apexZone))
                 throw new InvalidOperationException();
 
+            //in-flight XFR from a disposed/replaced Secondary must not mutate a new apex under the same name
+            if (apexZone is not SecondaryZone)
+                throw new InvalidOperationException("Cannot apply zone transfer records to a non-secondary zone: " + zoneName);
+
             Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> xfrRecordsGroupedByDomain = DnsResourceRecord.GroupRecords(xfrRecords, true);
 
             //find delegations and attach glue records
@@ -3130,7 +3245,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                         if (nsRecord.Name.Length > zoneName.Length)
                             delegatedNames.Add(nsRecord.Name.ToLowerInvariant());
 
-                        string nsDomain = (nsRecord.RDATA as DnsNSRecordData).NameServer;
+                        string nsDomain = (nsRecord.RDATA as DnsNSRecordData).NameServer.ToLowerInvariant();
 
                         if (xfrRecordsGroupedByDomain.TryGetValue(nsDomain, out Dictionary<DnsResourceRecordType, List<DnsResourceRecord>> glueEntry))
                         {
@@ -3216,6 +3331,9 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             if (!_root.TryGet(zoneName, out ApexZone apexZone))
                 throw new InvalidOperationException("No such zone was found: " + zoneName);
+
+            if (apexZone is not SecondaryZone)
+                throw new InvalidOperationException("Cannot apply incremental zone transfer records to a non-secondary zone: " + zoneName);
 
             IReadOnlyList<DnsResourceRecord> soaRecords = apexZone.GetRecords(DnsResourceRecordType.SOA);
             if (soaRecords.Count != 1)
@@ -4455,9 +4573,12 @@ namespace DnsServerCore.Dns.ZoneManagers
 
         private static async Task<bool> IsAddressAllowedToQueryAsync(ApexZone apexZone, IPAddress remoteIP)
         {
+            ApexZone memberApexZone = apexZone;
+
             async Task<bool> IsZoneNameServerAllowedAsync()
             {
-                IReadOnlyList<NameServerAddress> zoneNameServers = await apexZone.GetAllResolvedNameServerAddressesAsync();
+                //NS allow-list is always the member zone, not the catalog apex
+                IReadOnlyList<NameServerAddress> zoneNameServers = await memberApexZone.GetAllResolvedNameServerAddressesAsync();
 
                 foreach (NameServerAddress nameServer in zoneNameServers)
                 {

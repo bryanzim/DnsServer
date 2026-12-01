@@ -87,6 +87,10 @@ namespace DnsServerCore.Dns.Zones
         readonly bool _validateZone; //only for secondary zones
         readonly bool _validationFailed; //only for secondary zones
 
+        readonly bool _catalogVersionRejected; //Secondary Catalog: unsupported version wipe pending reconcile
+        readonly bool _catalogReconcileRequired; //Secondary Catalog: RFC 9432 §5.1 freeze pending reconcile
+        readonly bool _memberProvisionPending; //Secondary Catalog: coo/provision retry after restart
+
         #endregion
 
         #region constructor
@@ -473,6 +477,7 @@ namespace DnsServerCore.Dns.Zones
                 case 12:
                 case 13:
                 case 14:
+                case 15:
                     {
                         _name = bR.BaseStream.ReadShortString();
                         _type = (AuthZoneType)bR.ReadByte();
@@ -639,6 +644,13 @@ namespace DnsServerCore.Dns.Zones
                                     _primaryZoneTransferTsigKeyName = null;
 
                                 _expiry = bR.BaseStream.ReadDateTime();
+
+                                if (version >= 15)
+                                {
+                                    _catalogVersionRejected = bR.ReadBoolean();
+                                    _catalogReconcileRequired = bR.ReadBoolean();
+                                    _memberProvisionPending = bR.ReadBoolean();
+                                }
                                 break;
                         }
                     }
@@ -700,6 +712,10 @@ namespace DnsServerCore.Dns.Zones
                 _primaryZoneTransferTsigKeyName = secondaryCatalogZone.PrimaryZoneTransferTsigKeyName;
 
                 _expiry = secondaryCatalogZone.Expiry;
+
+                _catalogVersionRejected = secondaryCatalogZone.CatalogVersionRejected;
+                _catalogReconcileRequired = secondaryCatalogZone.CatalogReconcileRequired;
+                _memberProvisionPending = secondaryCatalogZone.MemberProvisionPending;
             }
             else if (_apexZone is SecondaryForwarderZone secondaryForwarderZone)
             {
@@ -844,12 +860,22 @@ namespace DnsServerCore.Dns.Zones
             if (count < 1)
                 return null;
 
-            NameServerAddress[] nameServerAddresses = new NameServerAddress[count];
+            List<NameServerAddress> nameServerAddresses = new List<NameServerAddress>(count);
 
             for (int i = 0; i < count; i++)
-                nameServerAddresses[i] = new NameServerAddress(bR);
+            {
+                //allowInsecureHttp:true so pre-v4 http:// DoH can deserialize; drop entries that still fail
+                try
+                {
+                    nameServerAddresses.Add(new NameServerAddress(bR, allowInsecureHttp: true));
+                }
+                catch (ArgumentException)
+                {
+                    //skip unreadable cleartext DoH / invalid primary
+                }
+            }
 
-            return nameServerAddresses;
+            return nameServerAddresses.Count > 0 ? nameServerAddresses.ToArray() : null;
         }
 
         internal static void WriteNameServerAddressesTo(IReadOnlyCollection<NameServerAddress> nameServerAddresses, BinaryWriter bW)
@@ -1191,7 +1217,7 @@ namespace DnsServerCore.Dns.Zones
             if (_apexZone is null)
                 throw new InvalidOperationException();
 
-            bW.Write((byte)14); //version
+            bW.Write((byte)15); //version
 
             bW.BaseStream.WriteShortString(_name);
             bW.Write((byte)_type);
@@ -1248,7 +1274,7 @@ namespace DnsServerCore.Dns.Zones
 
                     WriteNameServerAddressesTo(_primaryNameServerAddresses, bW);
                     bW.Write((byte)_primaryZoneTransferProtocol);
-                    bW.Write(_primaryZoneTransferTsigKeyName ?? "");
+                    bW.BaseStream.WriteShortString(_primaryZoneTransferTsigKeyName ?? "");
 
                     bW.BaseStream.WriteDateTime(_expiry);
                     bW.Write(_validateZone);
@@ -1301,7 +1327,7 @@ namespace DnsServerCore.Dns.Zones
 
                     WriteNameServerAddressesTo(_primaryNameServerAddresses, bW);
                     bW.Write((byte)_primaryZoneTransferProtocol);
-                    bW.Write(_primaryZoneTransferTsigKeyName ?? "");
+                    bW.BaseStream.WriteShortString(_primaryZoneTransferTsigKeyName ?? "");
 
                     bW.BaseStream.WriteDateTime(_expiry);
                     break;
@@ -1330,9 +1356,13 @@ namespace DnsServerCore.Dns.Zones
 
                     WriteNameServerAddressesTo(_primaryNameServerAddresses, bW);
                     bW.Write((byte)_primaryZoneTransferProtocol);
-                    bW.Write(_primaryZoneTransferTsigKeyName ?? "");
+                    bW.BaseStream.WriteShortString(_primaryZoneTransferTsigKeyName ?? "");
 
                     bW.BaseStream.WriteDateTime(_expiry);
+
+                    bW.Write(CatalogVersionRejected);
+                    bW.Write(CatalogReconcileRequired);
+                    bW.Write(MemberProvisionPending);
                     break;
             }
         }
@@ -1993,6 +2023,39 @@ namespace DnsServerCore.Dns.Zones
                     default:
                         return false;
                 }
+            }
+        }
+
+        public bool CatalogVersionRejected
+        {
+            get
+            {
+                if (_apexZone is SecondaryCatalogZone secondaryCatalogZone)
+                    return secondaryCatalogZone.CatalogVersionRejected;
+
+                return _catalogVersionRejected;
+            }
+        }
+
+        public bool CatalogReconcileRequired
+        {
+            get
+            {
+                if (_apexZone is SecondaryCatalogZone secondaryCatalogZone)
+                    return secondaryCatalogZone.CatalogReconcileRequired;
+
+                return _catalogReconcileRequired;
+            }
+        }
+
+        public bool MemberProvisionPending
+        {
+            get
+            {
+                if (_apexZone is SecondaryCatalogZone secondaryCatalogZone)
+                    return secondaryCatalogZone.MemberProvisionPending;
+
+                return _memberProvisionPending;
             }
         }
 

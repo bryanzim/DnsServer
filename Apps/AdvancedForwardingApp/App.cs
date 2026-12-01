@@ -67,29 +67,38 @@ namespace AdvancedForwarding
 
         #region private
 
-        private static List<DnsForwarderRecordData> GetUpdatedForwarderRecords(IReadOnlyList<DnsForwarderRecordData> forwarderRecords, bool dnssecValidation, ConfigProxyServer? configProxyServer)
+        private static List<DnsForwarderRecordData> GetUpdatedForwarderRecords(IReadOnlyList<DnsForwarderRecordData> forwarderRecords, bool dnssecValidation, ConfigProxyServer? configProxyServer, bool allowInsecureHttp)
         {
             List<DnsForwarderRecordData> newForwarderRecords = new List<DnsForwarderRecordData>(forwarderRecords.Count);
 
             foreach (DnsForwarderRecordData forwarderRecord in forwarderRecords)
-                newForwarderRecords.Add(GetForwarderRecord(forwarderRecord.Protocol, forwarderRecord.Forwarder, dnssecValidation, configProxyServer));
+            {
+                try
+                {
+                    newForwarderRecords.Add(GetForwarderRecord(forwarderRecord.Protocol, forwarderRecord.Forwarder, dnssecValidation, configProxyServer, allowInsecureHttp));
+                }
+                catch (ArgumentException)
+                {
+                    //cleartext DoH rejected by policy; drop like DnsServer NormalizeForwarders
+                }
+            }
 
             return newForwarderRecords;
         }
 
         private static DnsForwarderRecordData GetForwarderRecord(NameServerAddress forwarder, bool dnssecValidation, ConfigProxyServer? configProxyServer)
         {
-            return GetForwarderRecord(forwarder.Protocol, forwarder.ToString(), dnssecValidation, configProxyServer);
+            return GetForwarderRecord(forwarder.Protocol, forwarder.ToString(), dnssecValidation, configProxyServer, forwarder.AllowInsecureHttp);
         }
 
-        private static DnsForwarderRecordData GetForwarderRecord(DnsTransportProtocol protocol, string forwarder, bool dnssecValidation, ConfigProxyServer? configProxyServer)
+        private static DnsForwarderRecordData GetForwarderRecord(DnsTransportProtocol protocol, string forwarder, bool dnssecValidation, ConfigProxyServer? configProxyServer, bool allowInsecureHttp)
         {
             DnsForwarderRecordData forwarderRecord;
 
             if (configProxyServer is null)
-                forwarderRecord = new DnsForwarderRecordData(protocol, forwarder, dnssecValidation, DnsForwarderRecordProxyType.DefaultProxy, null, 0, null, null, 0);
+                forwarderRecord = new DnsForwarderRecordData(protocol, forwarder, dnssecValidation, DnsForwarderRecordProxyType.DefaultProxy, null, 0, null, null, 0, allowInsecureHttp);
             else
-                forwarderRecord = new DnsForwarderRecordData(protocol, forwarder, dnssecValidation, configProxyServer.Type, configProxyServer.ProxyAddress, configProxyServer.ProxyPort, configProxyServer.ProxyUsername, configProxyServer.ProxyPassword, 0);
+                forwarderRecord = new DnsForwarderRecordData(protocol, forwarder, dnssecValidation, configProxyServer.Type, configProxyServer.ProxyAddress, configProxyServer.ProxyPort, configProxyServer.ProxyUsername, configProxyServer.ProxyPassword, 0, allowInsecureHttp);
 
             return forwarderRecord;
         }
@@ -135,7 +144,7 @@ namespace AdvancedForwarding
 
             if (jsonConfig.TryReadArrayAsMap("forwarders", delegate (JsonElement jsonForwarder)
             {
-                ConfigForwarder forwarder = new ConfigForwarder(jsonForwarder, _configProxyServers);
+                ConfigForwarder forwarder = new ConfigForwarder(jsonForwarder, _configProxyServers, dnsServer.AllowInsecureDohUpstreams);
                 return new Tuple<string, ConfigForwarder>(forwarder.Name, forwarder);
             }, out Dictionary<string, ConfigForwarder>? configForwarders))
                 _configForwarders = configForwarders;
@@ -564,9 +573,9 @@ namespace AdvancedForwarding
 
             #region public
 
-            public void UpdateForwarderRecords(bool dnssecValidation, ConfigProxyServer? proxy)
+            public void UpdateForwarderRecords(bool dnssecValidation, ConfigProxyServer? proxy, bool allowInsecureHttp)
             {
-                _forwarderRecords = GetUpdatedForwarderRecords(_forwarderRecords, dnssecValidation, proxy);
+                _forwarderRecords = GetUpdatedForwarderRecords(_forwarderRecords, dnssecValidation, proxy, allowInsecureHttp);
             }
 
             #endregion
@@ -724,7 +733,14 @@ namespace AdvancedForwarding
                                             nextWord = PopWord(ref forwarder);
                                         }
 
-                                        forwarderRecords.Add(GetForwarderRecord(NameServerAddress.Parse(word), _dnssecValidation, _configProxyServer));
+                                        try
+                                        {
+                                            forwarderRecords.Add(GetForwarderRecord(NameServerAddress.Parse(word, _dnsServer.AllowInsecureDohUpstreams), _dnssecValidation, _configProxyServer));
+                                        }
+                                        catch (ArgumentException)
+                                        {
+                                            //cleartext DoH rejected by policy; soft-skip like ConfigForwarder
+                                        }
 
                                         word = nextWord;
                                     }
@@ -737,7 +753,14 @@ namespace AdvancedForwarding
                             }
                             else
                             {
-                                defaultForwarderRecords.Add(GetForwarderRecord(NameServerAddress.Parse(line), _dnssecValidation, _configProxyServer));
+                                try
+                                {
+                                    defaultForwarderRecords.Add(GetForwarderRecord(NameServerAddress.Parse(line, _dnsServer.AllowInsecureDohUpstreams), _dnssecValidation, _configProxyServer));
+                                }
+                                catch (ArgumentException)
+                                {
+                                    //cleartext DoH rejected by policy; soft-skip like ConfigForwarder
+                                }
                             }
                         }
 
@@ -804,10 +827,10 @@ namespace AdvancedForwarding
                 else
                 {
                     //update only forwarder records
-                    _defaultForwarderRecords = GetUpdatedForwarderRecords(_defaultForwarderRecords ?? [], _dnssecValidation, _configProxyServer);
+                    _defaultForwarderRecords = GetUpdatedForwarderRecords(_defaultForwarderRecords ?? [], _dnssecValidation, _configProxyServer, _dnsServer.AllowInsecureDohUpstreams);
 
                     foreach (Forwarding forwarding in _forwardings ?? [])
-                        forwarding.UpdateForwarderRecords(_dnssecValidation, _configProxyServer);
+                        forwarding.UpdateForwarderRecords(_dnssecValidation, _configProxyServer, _dnsServer.AllowInsecureDohUpstreams);
                 }
             }
 
@@ -903,7 +926,7 @@ namespace AdvancedForwarding
 
             #region constructor
 
-            public ConfigForwarder(JsonElement jsonForwarder, Dictionary<string, ConfigProxyServer>? configProxyServers)
+            public ConfigForwarder(JsonElement jsonForwarder, Dictionary<string, ConfigProxyServer>? configProxyServers, bool allowInsecureHttp)
             {
                 _name = jsonForwarder.GetProperty("name").ToString();
 
@@ -916,10 +939,31 @@ namespace AdvancedForwarding
                 if (!string.IsNullOrEmpty(proxyName) && ((configProxyServers is null) || !configProxyServers.TryGetValue(proxyName, out configProxyServer)))
                     throw new FormatException("Proxy server was not defined: " + proxyName);
 
-                _forwarderRecords = jsonForwarder.ReadArray("forwarderAddresses", delegate (string address)
+                List<DnsForwarderRecordData> forwarderRecords = new List<DnsForwarderRecordData>();
+
+                if (jsonForwarder.TryGetProperty("forwarderAddresses", out JsonElement jsonAddresses) && (jsonAddresses.ValueKind == JsonValueKind.Array))
                 {
-                    return GetForwarderRecord(forwarderProtocol, address, dnssecValidation, configProxyServer);
-                }) ?? throw new FormatException("No 'forwarderAddresses' were configured.");
+                    foreach (JsonElement jsonAddress in jsonAddresses.EnumerateArray())
+                    {
+                        string? address = jsonAddress.GetString();
+                        if (string.IsNullOrEmpty(address))
+                            continue;
+
+                        try
+                        {
+                            forwarderRecords.Add(GetForwarderRecord(forwarderProtocol, address, dnssecValidation, configProxyServer, allowInsecureHttp));
+                        }
+                        catch (ArgumentException)
+                        {
+                            //cleartext DoH rejected by policy; drop like NormalizeForwarders / GetUpdatedForwarderRecords
+                        }
+                    }
+                }
+
+                if (forwarderRecords.Count == 0)
+                    throw new FormatException("No 'forwarderAddresses' were configured.");
+
+                _forwarderRecords = forwarderRecords.ToArray();
             }
 
             #endregion

@@ -26,6 +26,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using TechnitiumLibrary;
+using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.EDnsOptions;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
@@ -67,6 +68,7 @@ namespace DnsServerCore.Dns.Zones
         bool _validationFailed;
 
         bool _resync;
+        bool _resyncRequested; //guarded by _refreshTimerLock; sticky when TriggerResync races an in-flight refresh
         bool _memberProvisionPending;
 
         #endregion
@@ -80,7 +82,7 @@ namespace DnsServerCore.Dns.Zones
 
             _overrideCatalogPrimaryNameServers = zoneInfo.OverrideCatalogPrimaryNameServers;
 
-            _primaryNameServerAddresses = zoneInfo.PrimaryNameServerAddresses;
+            _primaryNameServerAddresses = DnsServer.NormalizeNameServerAddresses(zoneInfo.PrimaryNameServerAddresses, dnsServer.AllowInsecureDohUpstreams);
             _primaryZoneTransferProtocol = zoneInfo.PrimaryZoneTransferProtocol;
             _primaryZoneTransferTsigKeyName = zoneInfo.PrimaryZoneTransferTsigKeyName;
 
@@ -89,6 +91,7 @@ namespace DnsServerCore.Dns.Zones
 
             _validateZone = zoneInfo.ValidateZone;
             _validationFailed = zoneInfo.ValidationFailed;
+            _memberProvisionPending = zoneInfo.MemberProvisionPending;
 
             _refreshTimer = new Timer(RefreshTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
 
@@ -138,19 +141,24 @@ namespace DnsServerCore.Dns.Zones
                 }
                 else
                 {
-                    DnsClient dnsClient = new DnsClient(secondaryZone.PrimaryNameServerAddresses);
+                    IReadOnlyList<NameServerAddress> soaPrimaries = FilterPrivatePrimaryAddressesForCreate(secondaryZone.PrimaryNameServerAddresses, secondaryZone._dnsServer.AllowPrivateNameServers);
+                    if (soaPrimaries.Count == 0)
+                        throw new DnsServerException("DNS Server has no usable primary name server addresses for SOA probe (private addresses filtered) for: " + secondaryZone.ToString());
+
+                    DnsClient dnsClient = new DnsClient(soaPrimaries);
                     List<Task> tasks = new List<Task>(dnsClient.Servers.Count);
 
                     foreach (NameServerAddress nameServerAddress in dnsClient.Servers)
                     {
                         if (nameServerAddress.IsIPEndPointStale)
-                            tasks.Add(nameServerAddress.ResolveIPAddressAsync(secondaryZone._dnsServer, secondaryZone._dnsServer.IPv6Mode));
+                            tasks.Add(nameServerAddress.ResolveIPAddressAsync(secondaryZone._dnsServer, secondaryZone._dnsServer.IPv6Mode, allowPrivateNameServers: secondaryZone._dnsServer.AllowPrivateNameServers));
                     }
 
                     await Task.WhenAll(tasks);
 
                     dnsClient.Proxy = secondaryZone._dnsServer.Proxy;
                     dnsClient.IPv6Mode = secondaryZone._dnsServer.IPv6Mode;
+                    dnsClient.AllowPrivateNameServers = secondaryZone._dnsServer.AllowPrivateNameServers;
 
                     DnsDatagram soaRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [soaQuestion], null, null, null, secondaryZone._dnsServer.UdpPayloadSize);
 
@@ -245,6 +253,15 @@ namespace DnsServerCore.Dns.Zones
 
                     try
                     {
+                        lock (_refreshTimerLock)
+                        {
+                            if (_resyncRequested)
+                            {
+                                _resync = true;
+                                _resyncRequested = false;
+                            }
+                        }
+
                         if (Disabled && !_resync)
                             return;
 
@@ -259,13 +276,13 @@ namespace DnsServerCore.Dns.Zones
 
                         if ((secondaryCatalogZone is not null) && !_overrideCatalogPrimaryNameServers)
                         {
-                            primaryNameServerAddresses = await GetResolvedNameServerAddressesAsync(secondaryCatalogZone.PrimaryNameServerAddresses);
+                            primaryNameServerAddresses = await GetResolvedNameServerAddressesAsync(secondaryCatalogZone.PrimaryNameServerAddresses, forOutboundConnection: true);
                             primaryZoneTransferProtocol = secondaryCatalogZone.PrimaryZoneTransferProtocol;
                             primaryZoneTransferTsigKeyName = secondaryCatalogZone.PrimaryZoneTransferTsigKeyName;
                         }
                         else
                         {
-                            primaryNameServerAddresses = await GetResolvedPrimaryNameServerAddressesAsync();
+                            primaryNameServerAddresses = await GetResolvedPrimaryNameServerAddressesAsync(forOutboundConnection: true);
                             primaryZoneTransferProtocol = _primaryZoneTransferProtocol;
                             primaryZoneTransferTsigKeyName = _primaryZoneTransferTsigKeyName;
                         }
@@ -412,6 +429,7 @@ namespace DnsServerCore.Dns.Zones
                 DnsClient xfrClient = new DnsClient(updatedNameServers);
                 xfrClient.Proxy = _dnsServer.Proxy;
                 xfrClient.IPv6Mode = _dnsServer.IPv6Mode;
+                xfrClient.AllowPrivateNameServers = _dnsServer.AllowPrivateNameServers;
                 xfrClient.Retries = REFRESH_RETRIES;
                 xfrClient.Concurrency = 1;
 
@@ -446,8 +464,8 @@ namespace DnsServerCore.Dns.Zones
                     DnsResourceRecord receivedSoaRecord = soaResponse.Answer[0];
                     DnsSOARecordData receivedSoa = receivedSoaRecord.RDATA as DnsSOARecordData;
 
-                    //compare using sequence space arithmetic
-                    if (!currentSoa.IsZoneUpdateAvailable(receivedSoa))
+                    //expired / never-transferred must always transfer; a real serial 0 after first sync is still subject to RFC 1982
+                    if (!_isExpired && !currentSoa.IsZoneUpdateAvailable(receivedSoa))
                     {
                         _dnsServer.LogManager.Write("DNS Server successfully checked for '" + ToString() + "' " + GetZoneTypeName() + " zone update from: " + soaResponse.Metadata.NameServer.ToString());
 
@@ -508,7 +526,7 @@ namespace DnsServerCore.Dns.Zones
                     else
                         xfrResponse = await xfrClient.TsigResolveAsync(xfrRequest, key, REFRESH_TSIG_FUDGE);
 
-                    if (doIXFR && ((xfrResponse.RCODE == DnsResponseCode.NotImplemented) || (xfrResponse.RCODE == DnsResponseCode.Refused)))
+                    if (doIXFR && ((xfrResponse.RCODE == DnsResponseCode.NotImplemented) || (xfrResponse.RCODE == DnsResponseCode.Refused) || (xfrResponse.RCODE == DnsResponseCode.FormatError)))
                     {
                         doIXFR = false;
                         continue;
@@ -532,8 +550,12 @@ namespace DnsServerCore.Dns.Zones
                         return (false, 0u);
                     }
 
-                    if (_resync || currentSoa.IsZoneUpdateAvailable(xfrSoa))
+                    //expired / never-transferred / resync must apply; a real serial 0 after first sync uses RFC 1982 only
+                    if (_resync || _isExpired || currentSoa.IsZoneUpdateAvailable(xfrSoa))
                     {
+                        if (_disposed)
+                            return (false, 0u); //zone was replaced/deleted while this XFR was in flight
+
                         xfrResponse = xfrResponse.Join(); //join multi message response
 
                         if (doIXFR)
@@ -554,6 +576,9 @@ namespace DnsServerCore.Dns.Zones
                                 continue;
                             }
 
+                            if (_disposed)
+                                return (false, 0u);
+
                             if (historyRecords.Count > 0)
                                 await FinalizeIncrementalZoneTransferAsync(historyRecords);
                             else
@@ -562,6 +587,10 @@ namespace DnsServerCore.Dns.Zones
                         else
                         {
                             _dnsServer.AuthZoneManager.SyncZoneTransferRecords(_name, xfrResponse.Answer);
+
+                            if (_disposed)
+                                return (false, 0u);
+
                             await FinalizeZoneTransferAsync();
                         }
 
@@ -606,6 +635,8 @@ namespace DnsServerCore.Dns.Zones
                     else
                     {
                         _dnsServer.LogManager.Write("DNS Server successfully checked for '" + ToString() + "' " + GetZoneTypeName() + " zone update from: " + xfrResponse.Metadata.NameServer.ToString());
+
+                        await OnZoneTransferUpToDateAsync();
 
                         if (xfrResponse.EDNS is not null)
                         {
@@ -911,6 +942,13 @@ namespace DnsServerCore.Dns.Zones
 
             lock (_refreshTimerLock)
             {
+                //NOTIFY during an in-flight transfer must not be dropped; re-run once the current refresh finishes
+                if (_refreshInProgress)
+                {
+                    _refreshPending = true;
+                    return;
+                }
+
                 if (_refreshTimerTriggered)
                     return;
 
@@ -919,19 +957,59 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
+        internal static IReadOnlyList<NameServerAddress> FilterPrivatePrimaryAddressesForCreate(IReadOnlyList<NameServerAddress> primaryNameServerAddresses, bool allowPrivateNameServers)
+        {
+            if (allowPrivateNameServers || (primaryNameServerAddresses is null) || (primaryNameServerAddresses.Count == 0))
+                return primaryNameServerAddresses ?? [];
+
+            List<NameServerAddress> filtered = new List<NameServerAddress>(primaryNameServerAddresses.Count);
+            foreach (NameServerAddress nameServer in primaryNameServerAddresses)
+            {
+                //resolved private literals must not SOA-probe when AllowPrivateNameServers is off; unresolved hosts still resolve under that policy
+                if (!nameServer.IsIPEndPointStale && (nameServer.IPEndPoint is not null) && NetUtilities.IsPrivateIP(nameServer.IPEndPoint.Address))
+                    continue;
+
+                filtered.Add(nameServer);
+            }
+
+            return filtered;
+        }
+
         protected void RequestMemberProvisionRetry()
         {
             _memberProvisionPending = true;
+            //cross-catalog coo/hand-off must not wait for the peer's next scheduled refresh/NOTIFY
+            TriggerRefresh();
+        }
+
+        internal bool MemberProvisionPending
+        { get { return _memberProvisionPending; } }
+
+        //Secondary Catalog may still need membership reconcile when the SOA is already current
+        protected virtual Task OnZoneTransferUpToDateAsync()
+        {
+            return Task.CompletedTask;
         }
 
         public void TriggerResync()
         {
             lock (_refreshTimerLock)
             {
-                if (_refreshTimerTriggered)
-                    return;
-
                 _resync = true;
+
+                if (_refreshInProgress)
+                {
+                    //do not clear _resync on the in-flight success path without a follow-up run
+                    _resyncRequested = true;
+                    _refreshPending = true;
+                    return;
+                }
+
+                if (_refreshTimerTriggered)
+                {
+                    _resyncRequested = true;
+                    return;
+                }
 
                 _refreshTimerTriggered = true;
                 _refreshTimer?.Change(0, Timeout.Infinite);
@@ -1087,7 +1165,7 @@ namespace DnsServerCore.Dns.Zones
             }
         }
 
-        static string NormalizeZoneTransferTsigKeyName(string keyName)
+        internal static string NormalizeZoneTransferTsigKeyName(string keyName)
         {
             keyName = keyName.TrimEnd('.').ToLowerInvariant();
 
@@ -1105,7 +1183,7 @@ namespace DnsServerCore.Dns.Zones
                 if (value is null)
                     _primaryZoneTransferTsigKeyName = string.Empty;
                 else
-                    _primaryZoneTransferTsigKeyName = value;
+                    _primaryZoneTransferTsigKeyName = NormalizeZoneTransferTsigKeyName(value);
 
                 //update catalog zone property
                 if (!Disabled)

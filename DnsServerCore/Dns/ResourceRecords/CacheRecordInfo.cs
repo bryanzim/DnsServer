@@ -150,8 +150,9 @@ namespace DnsServerCore.Dns.ResourceRecords
                 _eDnsClientSubnet.WriteTo(bW);
             }
 
-            if (_responseMetadata is null)
+            if ((_responseMetadata is null) || (_responseMetadata.NameServer is null))
             {
+                //skip descriptive metadata when soft-nulled on load (legacy cleartext DoH / corrupt NSA)
                 bW.Write(false);
             }
             else

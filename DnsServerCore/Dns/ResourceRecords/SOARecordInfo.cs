@@ -17,6 +17,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 */
 
+using System;
 using System.Collections.Generic;
 using System.IO;
 using TechnitiumLibrary.IO;
@@ -62,12 +63,21 @@ namespace DnsServerCore.Dns.ResourceRecords
                     int count = bR.ReadByte();
                     if (count > 0)
                     {
-                        NameServerAddress[] primaryNameServers = new NameServerAddress[count];
+                        List<NameServerAddress> primaryNameServers = new List<NameServerAddress>(count);
 
-                        for (int i = 0; i < primaryNameServers.Length; i++)
-                            primaryNameServers[i] = new NameServerAddress(bR);
+                        for (int i = 0; i < count; i++)
+                        {
+                            try
+                            {
+                                primaryNameServers.Add(new NameServerAddress(bR, allowInsecureHttp: true));
+                            }
+                            catch (ArgumentException)
+                            {
+                                //skip unreadable cleartext DoH / invalid primary
+                            }
+                        }
 
-                        _primaryNameServers = primaryNameServers;
+                        _primaryNameServers = primaryNameServers.Count > 0 ? primaryNameServers.ToArray() : null;
                     }
 
                     _zoneTransferProtocol = (DnsTransportProtocol)bR.ReadByte();
