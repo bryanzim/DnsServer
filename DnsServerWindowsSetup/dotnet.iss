@@ -1,4 +1,4 @@
-#define DOTNET_VERSION "11.0.0"
+#define DOTNET_VERSION "11.0.1"
 
 [Setup]
 MinVersion=6.1sp1
