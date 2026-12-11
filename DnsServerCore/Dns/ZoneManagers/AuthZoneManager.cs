@@ -309,6 +309,19 @@ namespace DnsServerCore.Dns.ZoneManagers
             }
         }
 
+        private void RelinkRestoredCatalogMember(string memberZoneName, string catalogZoneName)
+        {
+            AuthZoneInfo restored = GetAuthZoneInfo(memberZoneName);
+            if ((restored is null) || (restored.ApexZone is null))
+                return;
+
+            if (restored.ApexZone.CatalogZoneName is not null)
+                return;
+
+            restored.ApexZone.CatalogZoneName = catalogZoneName;
+            SaveZoneFile(restored.Name);
+        }
+
         private void ClearPendingZoneSave(string zoneName, string tmpZoneFile)
         {
             zoneName = zoneName.ToLowerInvariant();
@@ -2144,50 +2157,59 @@ namespace DnsServerCore.Dns.ZoneManagers
                                         break;
                                     }
 
-                                    // the old zone resolves the catalog by name; that name is now this replacement, so clearing it first keeps the member pointer
+                                    // clear before ConvertZoneTypeTo so DeleteZone does not remove the new catalog PTR; re-link if convert restores a null-catalog snapshot
+                                    string memberCatalogName = newZoneInfo.Name;
                                     memberZoneInfo.ApexZone.CatalogZoneName = null;
 
-                                    AuthZoneInfo newMemberZoneInfo = ConvertZoneTypeTo(memberZoneInfo, AuthZoneType.Primary);
-                                    newMemberZoneInfo.ApexZone.CatalogZoneName = newZoneInfo.Name;
-
-                                    AuthZoneDnssecStatus dnssecStatus = memberZoneInfo.ApexZone.DnssecStatus;
-                                    if (dnssecStatus != AuthZoneDnssecStatus.Unsigned)
+                                    try
                                     {
-                                        //sign the new primary zone if the secondary zone was signed
-                                        SecondaryZone secondaryZone = memberZoneInfo.ApexZone as SecondaryZone;
+                                        AuthZoneInfo newMemberZoneInfo = ConvertZoneTypeTo(memberZoneInfo, AuthZoneType.Primary);
+                                        newMemberZoneInfo.ApexZone.CatalogZoneName = memberCatalogName;
 
-                                        IReadOnlyCollection<DnssecPrivateKey> dnssecPrivateKeys = secondaryZone.DnssecPrivateKeys;
-                                        if (dnssecPrivateKeys is not null)
+                                        AuthZoneDnssecStatus dnssecStatus = memberZoneInfo.ApexZone.DnssecStatus;
+                                        if (dnssecStatus != AuthZoneDnssecStatus.Unsigned)
                                         {
-                                            try
+                                            //sign the new primary zone if the secondary zone was signed
+                                            SecondaryZone secondaryZone = memberZoneInfo.ApexZone as SecondaryZone;
+
+                                            IReadOnlyCollection<DnssecPrivateKey> dnssecPrivateKeys = secondaryZone.DnssecPrivateKeys;
+                                            if (dnssecPrivateKeys is not null)
                                             {
-                                                IReadOnlyList<DnsResourceRecord> existingDnsKeyRecords = secondaryZone.GetRecords(DnsResourceRecordType.DNSKEY);
-
-                                                uint dnsKeyTtl = existingDnsKeyRecords[0].OriginalTtlValue;
-                                                bool useNSec3 = dnssecStatus == AuthZoneDnssecStatus.SignedWithNSEC3;
-                                                ushort iterations = 0;
-                                                byte[] salt = [];
-
-                                                if (useNSec3)
+                                                try
                                                 {
-                                                    IReadOnlyList<DnsResourceRecord> existingNsec3ParamRecord = secondaryZone.GetRecords(DnsResourceRecordType.NSEC3PARAM);
-                                                    DnsNSEC3PARAMRecordData nsec3Param = existingNsec3ParamRecord[0].RDATA as DnsNSEC3PARAMRecordData;
+                                                    IReadOnlyList<DnsResourceRecord> existingDnsKeyRecords = secondaryZone.GetRecords(DnsResourceRecordType.DNSKEY);
 
-                                                    iterations = nsec3Param.Iterations;
-                                                    salt = nsec3Param.Salt;
+                                                    uint dnsKeyTtl = existingDnsKeyRecords[0].OriginalTtlValue;
+                                                    bool useNSec3 = dnssecStatus == AuthZoneDnssecStatus.SignedWithNSEC3;
+                                                    ushort iterations = 0;
+                                                    byte[] salt = [];
+
+                                                    if (useNSec3)
+                                                    {
+                                                        IReadOnlyList<DnsResourceRecord> existingNsec3ParamRecord = secondaryZone.GetRecords(DnsResourceRecordType.NSEC3PARAM);
+                                                        DnsNSEC3PARAMRecordData nsec3Param = existingNsec3ParamRecord[0].RDATA as DnsNSEC3PARAMRecordData;
+
+                                                        iterations = nsec3Param.Iterations;
+                                                        salt = nsec3Param.Salt;
+                                                    }
+
+                                                    PrimaryZone newPrimaryZone = newMemberZoneInfo.ApexZone as PrimaryZone;
+                                                    newPrimaryZone.SignZone(dnssecPrivateKeys, dnsKeyTtl, useNSec3, iterations, salt);
                                                 }
-
-                                                PrimaryZone newPrimaryZone = newMemberZoneInfo.ApexZone as PrimaryZone;
-                                                newPrimaryZone.SignZone(dnssecPrivateKeys, dnsKeyTtl, useNSec3, iterations, salt);
-                                            }
-                                            catch (Exception ex)
-                                            {
-                                                _dnsServer.LogManager.Write(ex);
+                                                catch (Exception ex)
+                                                {
+                                                    _dnsServer.LogManager.Write(ex);
+                                                }
                                             }
                                         }
-                                    }
 
-                                    SaveZoneFile(newMemberZoneInfo.Name);
+                                        SaveZoneFile(newMemberZoneInfo.Name);
+                                    }
+                                    catch
+                                    {
+                                        RelinkRestoredCatalogMember(memberZoneInfo.Name, memberCatalogName);
+                                        throw;
+                                    }
                                 }
                                 catch
                                 {
@@ -2198,13 +2220,21 @@ namespace DnsServerCore.Dns.ZoneManagers
                             case AuthZoneType.SecondaryForwarder:
                                 try
                                 {
-                                    // the old zone resolves the catalog by name; that name is now this replacement, so clearing it first keeps the member pointer
+                                    string memberCatalogName = newZoneInfo.Name;
                                     memberZoneInfo.ApexZone.CatalogZoneName = null;
 
-                                    AuthZoneInfo newMemberZoneInfo = ConvertZoneTypeTo(memberZoneInfo, AuthZoneType.Forwarder);
-                                    newMemberZoneInfo.ApexZone.CatalogZoneName = newZoneInfo.Name;
+                                    try
+                                    {
+                                        AuthZoneInfo newMemberZoneInfo = ConvertZoneTypeTo(memberZoneInfo, AuthZoneType.Forwarder);
+                                        newMemberZoneInfo.ApexZone.CatalogZoneName = memberCatalogName;
 
-                                    SaveZoneFile(newMemberZoneInfo.Name);
+                                        SaveZoneFile(newMemberZoneInfo.Name);
+                                    }
+                                    catch
+                                    {
+                                        RelinkRestoredCatalogMember(memberZoneInfo.Name, memberCatalogName);
+                                        throw;
+                                    }
                                 }
                                 catch
                                 {
@@ -4582,7 +4612,7 @@ namespace DnsServerCore.Dns.ZoneManagers
 
                 foreach (NameServerAddress nameServer in zoneNameServers)
                 {
-                    if (nameServer.IPEndPoint.Address.Equals(remoteIP))
+                    if (DnsServer.SameAddress(nameServer.IPEndPoint.Address, remoteIP))
                         return true;
                 }
 

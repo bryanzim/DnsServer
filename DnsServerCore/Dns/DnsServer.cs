@@ -3685,7 +3685,7 @@ namespace DnsServerCore.Dns
 
                 foreach (NameServerAddress primaryNameServer in primaryNameServerAddresses)
                 {
-                    if (primaryNameServer.IPEndPoint.Address.Equals(remoteAddress))
+                    if (SameAddress(primaryNameServer.IPEndPoint.Address, remoteAddress))
                         return true;
                 }
 
@@ -3762,7 +3762,7 @@ namespace DnsServerCore.Dns
 
                 foreach (NameServerAddress secondaryNameServer in secondaryNameServers)
                 {
-                    if (secondaryNameServer.IPEndPoint.Address.Equals(remoteAddress))
+                    if (SameAddress(secondaryNameServer.IPEndPoint.Address, remoteAddress))
                         return true;
                 }
 
@@ -4417,7 +4417,7 @@ namespace DnsServerCore.Dns
 
                 foreach (NameServerAddress secondaryNameServer in secondaryNameServers)
                 {
-                    if (secondaryNameServer.IPEndPoint.Address.Equals(remoteAddress))
+                    if (SameAddress(secondaryNameServer.IPEndPoint.Address, remoteAddress))
                         return true;
                 }
 
@@ -4574,7 +4574,7 @@ namespace DnsServerCore.Dns
 
                     foreach (NameServerAddress secondaryNameServer in secondaryNameServers)
                     {
-                        if (secondaryNameServer.IPEndPoint.Address.Equals(remoteAddress))
+                        if (SameAddress(secondaryNameServer.IPEndPoint.Address, remoteAddress))
                         {
                             allowedZoneNameServer = secondaryNameServer;
                             break;

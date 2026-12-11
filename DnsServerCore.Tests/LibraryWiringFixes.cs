@@ -164,13 +164,13 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
-        public void ZoneTransferTrackerCompletesWhenFirstMessageLacksSoa()
+        public void ZoneTransferTrackerFailsWhenFirstMessageLacksSoa()
         {
             DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("example", DnsResourceRecordType.AXFR, DnsClass.IN)]);
             DnsZoneTransferTracker tracker = new DnsZoneTransferTracker(request);
             DnsDatagram empty = new DnsDatagram(1, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError, request.Question);
 
-            Assert.True(tracker.Add(empty));
+            Assert.Throws<DnsClientException>(() => tracker.Add(empty));
         }
 
         [Fact]

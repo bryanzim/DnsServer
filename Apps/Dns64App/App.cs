@@ -403,7 +403,8 @@ namespace Dns64
 
                 if (!jsonGroup.TryReadArray("excludedIpv6", delegate (string strNetworkAddress)
                 {
-                    NetworkAddress networkAddress = NetworkAddress.Parse(strNetworkAddress);
+                    //keep ::ffff:0:0/96 as IPv6 — default Parse remaps mapped addresses to IPv4 for ACL matching
+                    NetworkAddress networkAddress = NetworkAddress.Parse(strNetworkAddress, false);
                     if (networkAddress.Address.AddressFamily != AddressFamily.InterNetworkV6)
                         throw new InvalidOperationException("An IPv6 network address is expected for 'excludedIpv6' array.");
 
