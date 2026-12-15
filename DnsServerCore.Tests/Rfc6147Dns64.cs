@@ -285,6 +285,81 @@ namespace DnsServerCore.Tests
             Assert.Equal(ipv4.GetReverseDomain(), ((DnsCNAMERecordData)cname.RDATA).Domain, ignoreCase: true);
         }
 
+        [Fact]
+        public async Task CnameAndSynthesizedAaaaForTheTargetAreBothReturned()
+        {
+            const string name = "cname-target.example";
+            const string target = "target.example";
+            IPAddress ipv4 = IPAddress.Parse("1.2.3.5");
+            _dns.Answer = question =>
+            {
+                if (question.Question[0].Type == DnsResourceRecordType.A)
+                    return Address(name, ipv4, 300);
+                throw new InvalidOperationException("Unexpected side query: " + question.Question[0].Type);
+            };
+
+            DnsDatagram original = new DnsDatagram(17, true, DnsOpcode.StandardQuery, false, false, true, true, false, false, DnsResponseCode.NoError,
+                [new DnsQuestionRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN)],
+                [new DnsResourceRecord(name, DnsResourceRecordType.CNAME, DnsClass.IN, 120, new DnsCNAMERecordData(target))]);
+
+            DnsDatagram response = await _app.PostProcessAsync(Question(name, false), _client, DnsTransportProtocol.Udp, original);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.CNAME, name));
+            DnsResourceRecord aaaa = DnsTest.Find(response.Answer, DnsResourceRecordType.AAAA, name);
+            Assert.NotNull(aaaa);
+            Assert.Equal(ipv4.MapToIPv6(WellKnownPrefix()), ((DnsAAAARecordData)aaaa.RDATA).Address);
+        }
+
+        [Fact]
+        public async Task SynthesizedAaaaTtlIsTheMinimumOfAAndSoa()
+        {
+            const string name = "ttl-cap.example";
+            IPAddress ipv4 = IPAddress.Parse("1.2.3.6");
+            _dns.Answer = _ => Address(name, ipv4, 40);
+
+            DnsDatagram response = await _app.PostProcessAsync(Question(name, false), _client, DnsTransportProtocol.Udp, Nodata(name, 18, authenticData: true, soaTtl: 100));
+
+            DnsResourceRecord aaaa = Assert.Single(response.Answer);
+            Assert.Equal(DnsResourceRecordType.AAAA, aaaa.Type);
+            Assert.Equal(40u, aaaa.TTL);
+        }
+
+        [Fact]
+        public async Task MultipleARecordsSynthesizeMultipleAaaaRecords()
+        {
+            const string name = "multi-a.example";
+            IPAddress first = IPAddress.Parse("1.2.3.7");
+            IPAddress second = IPAddress.Parse("1.2.3.8");
+            _dns.Answer = _ => new DnsDatagram(2, true, DnsOpcode.StandardQuery, false, false, true, true, false, false, DnsResponseCode.NoError,
+                [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)],
+                [
+                    new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 60, new DnsARecordData(first)),
+                    new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 60, new DnsARecordData(second))
+                ]);
+
+            DnsDatagram response = await _app.PostProcessAsync(Question(name, false), _client, DnsTransportProtocol.Udp, Nodata(name, 19, authenticData: true, soaTtl: 100));
+
+            Assert.Equal(2, response.Answer.Count);
+            Assert.All(response.Answer, record => Assert.Equal(DnsResourceRecordType.AAAA, record.Type));
+            Assert.Contains(response.Answer, record => ((DnsAAAARecordData)record.RDATA).Address.Equals(first.MapToIPv6(WellKnownPrefix())));
+            Assert.Contains(response.Answer, record => ((DnsAAAARecordData)record.RDATA).Address.Equals(second.MapToIPv6(WellKnownPrefix())));
+        }
+
+        [Fact]
+        public async Task ReverseNameForANonGlobalWellKnownEmbedIsSkipped()
+        {
+            //RFC 6052 §3.1: 64:ff9b::/96 must not represent a non-global IPv4 address
+            IPAddress ipv4 = IPAddress.Parse("10.1.2.3");
+            IPAddress ipv6 = ipv4.MapToIPv6(WellKnownPrefix());
+            DnsDatagram request = new DnsDatagram(16, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(ipv6.GetReverseDomain(), DnsResourceRecordType.PTR, DnsClass.IN)]);
+
+            DnsDatagram response = await _app.ProcessRequestAsync(request, _client, DnsTransportProtocol.Udp, true);
+
+            Assert.Null(response);
+            Assert.False(Dns64.App.MayEmbedIpv4(ipv4, WellKnownPrefix()));
+        }
+
         static TechnitiumLibrary.Net.NetworkAddress WellKnownPrefix()
         {
             return TechnitiumLibrary.Net.NetworkAddress.Parse("64:ff9b::/96");

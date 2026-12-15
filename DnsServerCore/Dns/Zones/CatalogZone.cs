@@ -270,6 +270,14 @@ namespace DnsServerCore.Dns.Zones
             return AuthZoneType.Primary;
         }
 
+        public void SetZoneTypeProperty(string memberZoneName, AuthZoneType zoneType)
+        {
+            string domain = "zone-type.ext." + GetMemberZoneDomain(memberZoneName);
+            DnsResourceRecord record = new DnsResourceRecord(domain, DnsResourceRecordType.TXT, DnsClass.IN, 0, new DnsTXTRecordData(zoneType.ToString().ToLowerInvariant()));
+            record.GetAuthGenericRecordInfo().LastModified = DateTime.UtcNow;
+            _dnsServer.AuthZoneManager.SetRecord(_name, record);
+        }
+
         public void SetAllowQueryProperty(IReadOnlyCollection<NetworkAccessControl> acl = null, string memberZoneName = null)
         {
             string domain = "allow-query.ext." + GetMemberZoneDomain(memberZoneName);

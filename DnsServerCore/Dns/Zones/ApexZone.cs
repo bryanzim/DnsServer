@@ -542,10 +542,37 @@ namespace DnsServerCore.Dns.Zones
                 if (_notifyFailed.Count == 0)
                     return;
 
-                if ((allowedZoneNameServer is not null) && (allowedZoneNameServer.DomainEndPoint is not null))
-                    _notifyFailed.Remove(allowedZoneNameServer.DomainEndPoint.Address);
+                //zone-NS path keys by host name; specified-notify path keys by IP.ToString()
+                if (allowedZoneNameServer is not null)
+                {
+                    string host = allowedZoneNameServer.Host;
+                    if (!string.IsNullOrEmpty(host))
+                        RemoveNotifyFailedHost(host);
+                }
 
-                _notifyFailed.Remove(allowedIPAddress.ToString());
+                if (allowedIPAddress is not null)
+                {
+                    RemoveNotifyFailedHost(allowedIPAddress.ToString());
+
+                    //IPv4 vs ::ffff:x must clear the same failed entry
+                    for (int i = _notifyFailed.Count - 1; i >= 0; i--)
+                    {
+                        if (IPAddress.TryParse(_notifyFailed[i], out IPAddress failedIp) && DnsServer.SameAddress(failedIp, allowedIPAddress))
+                            _notifyFailed.RemoveAt(i);
+                    }
+                }
+            }
+        }
+
+        void RemoveNotifyFailedHost(string host)
+        {
+            for (int i = 0; i < _notifyFailed.Count; i++)
+            {
+                if (_notifyFailed[i].Equals(host, StringComparison.OrdinalIgnoreCase))
+                {
+                    _notifyFailed.RemoveAt(i);
+                    return;
+                }
             }
         }
 
@@ -1057,6 +1084,23 @@ namespace DnsServerCore.Dns.Zones
         internal static uint GetNewSerialForTests(uint oldSerial, uint? updateSerial, bool useSoaSerialDateScheme)
         {
             return GetNewSerial(oldSerial, updateSerial, useSoaSerialDateScheme);
+        }
+
+        internal void SeedNotifyFailedForTests(params string[] hosts)
+        {
+            lock (_notifyFailed)
+            {
+                _notifyFailed.Clear();
+
+                if (hosts is not null)
+                {
+                    foreach (string host in hosts)
+                    {
+                        if (!string.IsNullOrEmpty(host) && !_notifyFailed.Contains(host))
+                            _notifyFailed.Add(host);
+                    }
+                }
+            }
         }
 
         internal void SetSoaSerial(uint newSerial)

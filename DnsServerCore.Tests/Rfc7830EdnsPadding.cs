@@ -41,6 +41,34 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task PaddedTlsResponseUsesZeroPaddingOctets()
+        {
+            const string zone = "pad-zero.example";
+            _dns.CreateZone(zone);
+
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)], udpPayloadSize: 1232, options: [new EDnsOption(EDnsOptionCode.PADDING, new EDnsUnknownOptionData(new byte[8]))]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tls, true);
+
+            EDnsOption padding = Assert.Single(response.EDNS.Options, option => option.Code == EDnsOptionCode.PADDING);
+            byte[] padBytes = ((EDnsUnknownOptionData)padding.Data).Data;
+            Assert.NotEmpty(padBytes);
+            Assert.All(padBytes, b => Assert.Equal(0, b));
+        }
+
+        [Fact]
+        public async Task UnpaddedTlsQueryDoesNotGetPadded()
+        {
+            const string zone = "no-pad-tls.example";
+            _dns.CreateZone(zone);
+
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN)], udpPayloadSize: 1232);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Tls, true);
+
+            Assert.NotNull(response.EDNS);
+            Assert.DoesNotContain(response.EDNS.Options, option => option.Code == EDnsOptionCode.PADDING);
+        }
+
+        [Fact]
         public async Task PaddedTlsQueryGetsPaddedResponse()
         {
             const string zone = "pad-tls.example";

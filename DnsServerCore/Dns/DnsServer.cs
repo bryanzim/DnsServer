@@ -2978,6 +2978,61 @@ namespace DnsServerCore.Dns
             return left.Equals(right);
         }
 
+        //RFC 2136 §2.2: map known conflict/policy rejects; leave operational faults as SERVFAIL
+        static DnsResponseCode GetUpdateExceptionResponseCode(Exception ex)
+        {
+            string message = ex.Message;
+
+            if (ex is InvalidOperationException)
+            {
+                //RRset coexistence conflicts
+                if (message.Contains("CNAME record cannot exists", StringComparison.Ordinal) ||
+                    message.Contains("Cannot add record: a CNAME", StringComparison.Ordinal) ||
+                    message.Contains("Cannot set CNAME record at zone apex", StringComparison.Ordinal) ||
+                    message.Contains("record already exists for the same name", StringComparison.Ordinal) ||
+                    message.Contains("DNAME record cannot exist with an NS", StringComparison.Ordinal) ||
+                    message.Contains("NS record cannot exist with a DNAME", StringComparison.Ordinal))
+                    return DnsResponseCode.YXRRSet;
+
+                //policy / structural rejects (not YXRRSet)
+                if (message.Contains("Cannot set DNSSEC records", StringComparison.Ordinal) ||
+                    message.Contains("Cannot add DNSSEC record", StringComparison.Ordinal) ||
+                    message.Contains("Cannot delete DNSSEC records", StringComparison.Ordinal) ||
+                    message.Contains("Cannot delete SOA record", StringComparison.Ordinal) ||
+                    message.Contains("Cannot add record: use SetRecords()", StringComparison.Ordinal) ||
+                    message.Contains("Cannot add record in ", StringComparison.Ordinal) ||
+                    message.Contains("Cannot set DS record at zone apex", StringComparison.Ordinal) ||
+                    message.Contains("record at zone apex", StringComparison.Ordinal))
+                    return DnsResponseCode.Refused;
+
+                if (message.Contains("Invalid SOA record", StringComparison.Ordinal))
+                    return DnsResponseCode.FormatError;
+
+                return DnsResponseCode.ServerFailure;
+            }
+
+            if (ex is DnsServerException)
+            {
+                //signing / transient operational faults stay SERVFAIL (check before broad "not supported")
+                if (message.Contains("Please try again", StringComparison.Ordinal) ||
+                    message.Contains("Cannot sign RRSet", StringComparison.Ordinal) ||
+                    message.Contains("no private key", StringComparison.OrdinalIgnoreCase))
+                    return DnsResponseCode.ServerFailure;
+
+                if (message.Contains("TTL cannot be greater than SOA EXPIRE", StringComparison.Ordinal) ||
+                    message.Contains("SOA RETRY cannot be greater than SOA REFRESH", StringComparison.Ordinal) ||
+                    message.Contains("SOA REFRESH cannot be greater than SOA EXPIRE", StringComparison.Ordinal) ||
+                    message.Contains("The record type is not supported", StringComparison.Ordinal) ||
+                    message.Contains("the record does not exists to be updated", StringComparison.Ordinal) ||
+                    message.Contains("disabling records in a signed zones is not supported", StringComparison.Ordinal))
+                    return DnsResponseCode.Refused;
+
+                return DnsResponseCode.ServerFailure;
+            }
+
+            return DnsResponseCode.ServerFailure;
+        }
+
         internal static IPEndPoint LoggedEndPoint(IPEndPoint connection, IPAddress forwardedClient)
         {
             if ((connection is null) || (forwardedClient is null) || SameAddress(connection.Address, forwardedClient))
@@ -3601,6 +3656,10 @@ namespace DnsServerCore.Dns
                     {
                         _log.Write(remoteEP, protocol, ex);
 
+                        DnsResponseCode updateRcode = GetUpdateExceptionResponseCode(ex);
+                        if (updateRcode != DnsResponseCode.ServerFailure)
+                            return new DnsDatagram(request.Identifier, true, DnsOpcode.Update, false, false, request.RecursionDesired, false, false, request.CheckingDisabled, updateRcode, request.Question) { Tag = DnsServerResponseType.Authoritative };
+
                         return ServerFailure(request, false, ex, DnsServerResponseType.Authoritative);
                     }
 
@@ -4077,7 +4136,8 @@ namespace DnsServerCore.Dns
                                         //Add to an RRset
                                         if (uRecord.Type == DnsResourceRecordType.CNAME)
                                         {
-                                            if (_authZoneManager.EnabledNameExists(zoneInfo.Name, uRecord.Name) && (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count == 0))
+                                            //include disabled RRsets — AuthZone.SetRecords rejects coexistence and would otherwise become SERVFAIL
+                                            if (_authZoneManager.NameExists(zoneInfo.Name, uRecord.Name) && (_authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count == 0))
                                             {
                                                 //current name exists and has non-CNAME records so cannot add CNAME record
                                                 return FailUpdate(DnsResponseCode.YXRRSet);
@@ -4099,9 +4159,9 @@ namespace DnsServerCore.Dns
                                                 return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
-                                            if (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
+                                            if (_authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
                                             {
-                                                //CNAME exclusivity also covers DNAME (RFC 6672 section 2.3 / RFC 2136 YXRRSet)
+                                                //CNAME exclusivity also covers DNAME (RFC 6672 section 2.3 / RFC 2136 YXRRSet); include disabled
                                                 return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
@@ -4116,8 +4176,9 @@ namespace DnsServerCore.Dns
                                         }
                                         else if (uRecord.Type == DnsResourceRecordType.SOA)
                                         {
+                                            //RFC 2136 §3.4.2.2: SOA updates are only valid at the zone apex
                                             if (!uRecord.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase))
-                                                continue; //can add SOA only to apex
+                                                return FailUpdate(DnsResponseCode.FormatError);
 
                                             IReadOnlyList<DnsResourceRecord> existingRRSet = _authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, uRecord.Type);
                                             AddToOriginalRRSets(uRecord.Name, uRecord.Type, existingRRSet);
@@ -4133,9 +4194,9 @@ namespace DnsServerCore.Dns
                                         }
                                         else
                                         {
-                                            if (_authZoneManager.GetEnabledRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
+                                            if (_authZoneManager.GetRecords(zoneInfo.Name, uRecord.Name, DnsResourceRecordType.CNAME).Count > 0)
                                             {
-                                                //current name contains CNAME so cannot add non-CNAME record
+                                                //current name contains CNAME (including disabled) so cannot add non-CNAME record
                                                 return FailUpdate(DnsResponseCode.YXRRSet);
                                             }
 
@@ -4532,7 +4593,7 @@ namespace DnsServerCore.Dns
                 {
                     foreach (EDnsOption option in request.EDNS.Options)
                     {
-                        if ((option.Code == EDnsOptionCode.EDNS_EXPIRE) && (option.Data is EDnsExpireOptionData expireOptionData) && (expireOptionData.Expire is null))
+                        if ((option.Code == EDnsOptionCode.EDNS_EXPIRE) && (option.Data is EDnsExpireOptionData))
                         {
                             if (zoneInfo.ApexZone is PrimaryZone primaryZone)
                             {
@@ -4562,26 +4623,17 @@ namespace DnsServerCore.Dns
             DnsDatagram xfrResponse = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, false, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, xfrRecords, udpPayloadSize: request.EDNS is null ? ushort.MinValue : _udpPayloadSize, options: eDnsOptions) { Tag = DnsServerResponseType.Authoritative };
             xfrResponse = xfrResponse.Split();
 
-            //update notify failed list
+            //update notify failed list (hostname keys from zone NS; IP keys from specified notify targets)
             NameServerAddress allowedZoneNameServer = null;
+            IReadOnlyList<NameServerAddress> notifySecondaryNameServers = await zoneInfo.ApexZone.GetResolvedSecondaryNameServerAddressesAsync();
 
-            switch (zoneInfo.Notify)
+            foreach (NameServerAddress secondaryNameServer in notifySecondaryNameServers)
             {
-                case AuthZoneNotify.ZoneNameServers:
-                case AuthZoneNotify.BothZoneAndSpecifiedNameServers:
-                    IPAddress remoteAddress = remoteEP.Address;
-                    IReadOnlyList<NameServerAddress> secondaryNameServers = await zoneInfo.ApexZone.GetResolvedSecondaryNameServerAddressesAsync();
-
-                    foreach (NameServerAddress secondaryNameServer in secondaryNameServers)
-                    {
-                        if (SameAddress(secondaryNameServer.IPEndPoint.Address, remoteAddress))
-                        {
-                            allowedZoneNameServer = secondaryNameServer;
-                            break;
-                        }
-                    }
-
+                if ((secondaryNameServer.IPEndPoint is not null) && SameAddress(secondaryNameServer.IPEndPoint.Address, remoteEP.Address))
+                {
+                    allowedZoneNameServer = secondaryNameServer;
                     break;
+                }
             }
 
             zoneInfo.ApexZone.RemoveFromNotifyFailedList(allowedZoneNameServer, remoteEP.Address);

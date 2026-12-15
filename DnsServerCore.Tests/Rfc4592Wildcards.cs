@@ -149,6 +149,26 @@ namespace DnsServerCore.Tests
             Assert.True(DnsTest.ContainsType(response.Authority, DnsResourceRecordType.NSEC) || DnsTest.ContainsType(response.Authority, DnsResourceRecordType.NSEC3), DnsTest.Describe(response));
         }
 
+        [Fact]
+        public async Task SynthesizedWildcardRrSigLabelsEqualsWildcardOwnerLabelCount()
+        {
+            //RFC 4035 §2.2 / RFC 4592: RRSIG Labels equals the wildcard owner label count (* not counted)
+            const string zone = "wild-labels.example";
+            const string wildcard = "*." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, wildcard, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.29")));
+            Sign(zone);
+
+            DnsDatagram response = await _dns.QueryAsync("www." + zone, DnsResourceRecordType.A, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            DnsResourceRecord rrsig = Assert.IsType<DnsResourceRecord>(DnsTest.Find(response.Answer, DnsResourceRecordType.RRSIG, "www." + zone));
+            DnsRRSIGRecordData data = Assert.IsType<DnsRRSIGRecordData>(rrsig.RDATA);
+            Assert.Equal(DnsResourceRecordType.A, data.TypeCovered);
+            Assert.Equal(DnsRRSIGRecordData.GetLabelCount(wildcard), data.Labels);
+            Assert.True(DnsRRSIGRecordData.GetLabelCount("www." + zone) > data.Labels);
+        }
+
         void Sign(string zone)
         {
             DnssecPrivateKey ksk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.KeySigningKey);

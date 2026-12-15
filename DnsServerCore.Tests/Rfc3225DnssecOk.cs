@@ -1,3 +1,4 @@
+using DnsServerCore.Dns.Dnssec;
 using System.Net;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
@@ -89,6 +90,56 @@ namespace DnsServerCore.Tests
             {
                 _dns.Server.DnssecValidation = previous;
             }
+        }
+
+        [Fact]
+        public async Task SignedAuthoritativeAnswerOmitsDnssecRecordsWithoutDo()
+        {
+            const string zone = "do-signed-omit.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.79")));
+            DnssecPrivateKey ksk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.KeySigningKey);
+            DnssecPrivateKey zsk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.ZoneSigningKey);
+            _dns.Server.AuthZoneManager.SignPrimaryZone(zone, ksk, zsk, 3600, false);
+
+            bool previous = _dns.Server.DnssecValidation;
+            try
+            {
+                _dns.Server.DnssecValidation = true;
+                DnsDatagram request = new DnsDatagram(5, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("www." + zone, DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.None);
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                Assert.NotNull(response.EDNS);
+                Assert.False(response.DnssecOk);
+                Assert.DoesNotContain(response.Answer, record => record.Type == DnsResourceRecordType.RRSIG);
+            }
+            finally
+            {
+                _dns.Server.DnssecValidation = previous;
+            }
+        }
+
+        [Fact]
+        public async Task SignedDelegationReferralUnderDoIncludesDsOrNsec()
+        {
+            const string zone = "do-referral.parent.example";
+            const string child = "child." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, child, DnsResourceRecordType.NS, new DnsNSRecordData("ns." + child));
+            DnssecPrivateKey ksk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.KeySigningKey);
+            DnssecPrivateKey zsk = DnssecPrivateKey.Create(DnssecAlgorithm.ED25519, DnssecPrivateKeyType.ZoneSigningKey);
+            _dns.Server.AuthZoneManager.SignPrimaryZone(zone, ksk, zsk, 3600, false);
+
+            DnsDatagram request = new DnsDatagram(6, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord("www." + child, DnsResourceRecordType.A, DnsClass.IN)], udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.True(response.DnssecOk);
+            Assert.False(response.AuthoritativeAnswer);
+            bool hasDs = DnsTest.Find(response.Authority, DnsResourceRecordType.DS, child) is not null;
+            bool hasNsec = DnsTest.ContainsType(response.Authority, DnsResourceRecordType.NSEC);
+            Assert.True(hasDs || hasNsec, DnsTest.Describe(response));
         }
 
         [Fact]

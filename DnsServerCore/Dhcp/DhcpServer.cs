@@ -1143,6 +1143,12 @@ namespace DnsServerCore.Dhcp
             }
         }
 
+        //test hook: RFC 2131 MUST-silent paths without binding UDP listeners
+        internal Task<DhcpMessage> ProcessDhcpMessageForTestsAsync(DhcpMessage request, IPEndPoint remoteEP, IPPacketInformation ipPacketInformation)
+        {
+            return ProcessDhcpMessageAsync(request, remoteEP, ipPacketInformation);
+        }
+
         internal void RemoveDnsEntries(Scope scope, Lease lease, bool force = false)
         {
             if (lease.Type == LeaseType.Reserved)
