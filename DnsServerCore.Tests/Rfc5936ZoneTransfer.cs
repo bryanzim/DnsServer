@@ -1,7 +1,9 @@
+using DnsServerCore.Dns;
 using DnsServerCore.Dns.ResourceRecords;
 using DnsServerCore.Dns.Zones;
 using System.Collections.Generic;
 using System.Net;
+using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 using TechnitiumLibrary.Net.Dns.EDnsOptions;
@@ -81,6 +83,88 @@ namespace DnsServerCore.Tests
             DnsDatagram resolvedResponse = await _dns.Server.DirectQueryAsync(request, new IPEndPoint(IPAddress.Parse("192.0.2.51"), 53), 10000);
             Assert.Equal(DnsResponseCode.NoError, resolvedResponse.RCODE);
             Assert.Equal(DnsResourceRecordType.SOA, DnsTest.AllAnswers(resolvedResponse)[0].Type);
+        }
+
+        [Fact]
+        public async Task AxfrEmitsAnIpv4MappedGlueAddressOnlyOnce()
+        {
+            const string zone = "axfr-mapped-glue.example";
+            AuthZoneInfo info = _dns.CreateZone(zone);
+            info.ZoneTransfer = AuthZoneTransfer.Allow;
+
+            const string externalServer = "ns.mapped.example.net";
+            IPAddress ipv4 = IPAddress.Parse("192.0.2.12");
+            _dns.Add(zone, zone, DnsResourceRecordType.NS, new DnsNSRecordData(externalServer));
+            Glue(zone, zone, externalServer, "192.0.2.12,::ffff:192.0.2.12");
+
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.AXFR, DnsClass.IN)]);
+            DnsDatagram response = await _dns.QueryAsync(request);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+
+            List<DnsResourceRecord> answers = DnsTest.AllAnswers(response);
+            int addressCount = 0;
+
+            foreach (DnsResourceRecord record in answers)
+            {
+                if (!record.Name.Equals(externalServer, System.StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                IPAddress address = null;
+                if ((record.Type == DnsResourceRecordType.A) && (record.RDATA is DnsARecordData a))
+                    address = a.Address;
+                else if ((record.Type == DnsResourceRecordType.AAAA) && (record.RDATA is DnsAAAARecordData aaaa))
+                    address = aaaa.Address;
+
+                if ((address is not null) && DnsServer.SameAddress(address, ipv4))
+                    addressCount++;
+            }
+
+            Assert.Equal(1, addressCount);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task SyncZoneTransferRecordsDropsBelowZoneCutKeepsOutOfBailiwickGlue()
+        {
+            const string zone = "axfr-sync-skip.example";
+            const string delegation = "child." + zone;
+            const string belowCut = "host." + delegation;
+            const string externalServer = "ns.external-sync.example.net";
+            await _dns.CreateSecondaryZoneAsync(zone);
+
+            DnsResourceRecord current = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
+            DnsResourceRecord delegationNs = new DnsResourceRecord(zone, DnsResourceRecordType.NS, DnsClass.IN, 300, new DnsNSRecordData("ns1." + delegation));
+            DnsResourceRecord belowCutAddress = new DnsResourceRecord(belowCut, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.201")));
+            DnsResourceRecord childDelegation = new DnsResourceRecord(delegation, DnsResourceRecordType.NS, DnsClass.IN, 300, new DnsNSRecordData("ns1." + delegation));
+            DnsResourceRecord externalNs = new DnsResourceRecord(zone, DnsResourceRecordType.NS, DnsClass.IN, 300, new DnsNSRecordData(externalServer));
+            DnsResourceRecord externalGlue = new DnsResourceRecord(externalServer, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.202")));
+            DnsResourceRecord stray = new DnsResourceRecord("stray.outside.example", DnsResourceRecordType.TXT, DnsClass.IN, 300, new DnsTXTRecordData("ignore"));
+
+            _dns.Server.AuthZoneManager.SyncZoneTransferRecords(zone, [current, delegationNs, belowCutAddress, childDelegation, externalNs, externalGlue, stray, current]);
+
+            Assert.Empty(_dns.Server.AuthZoneManager.GetRecords(zone, belowCut, DnsResourceRecordType.A));
+            List<DnsResourceRecord> synced = new List<DnsResourceRecord>();
+            _dns.Server.AuthZoneManager.ListAllZoneRecords(zone, synced);
+            Assert.DoesNotContain(synced, record => record.Name.Equals("stray.outside.example", System.StringComparison.OrdinalIgnoreCase));
+            DnsResourceRecord storedExternalNs = Assert.Single(_dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.NS), record => ((DnsNSRecordData)record.RDATA).NameServer.Equals(externalServer, System.StringComparison.OrdinalIgnoreCase));
+            IReadOnlyList<DnsResourceRecord> glue = storedExternalNs.GetAuthNSRecordInfo().GlueRecords;
+            Assert.NotNull(glue);
+            Assert.Equal(IPAddress.Parse("192.0.2.202"), ((DnsARecordData)Assert.Single(glue, record => record.Type == DnsResourceRecordType.A).RDATA).Address);
+        }
+
+        [Theory]
+        [InlineData(DnsTransportProtocol.Udp)]
+        [InlineData(DnsTransportProtocol.Https)]
+        public async Task AxfrOverUdpOrDohIsFormatError(DnsTransportProtocol protocol)
+        {
+            string zone = "axfr-transport-" + protocol.ToString().ToLowerInvariant() + ".example";
+            AuthZoneInfo info = _dns.CreateZone(zone);
+            info.ZoneTransfer = AuthZoneTransfer.Allow;
+
+            DnsDatagram request = new DnsDatagram(1, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(zone, DnsResourceRecordType.AXFR, DnsClass.IN)]);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), protocol, true);
+
+            Assert.Equal(DnsResponseCode.FormatError, response.RCODE);
         }
 
         void Glue(string zone, string owner, string nameServer, string address)

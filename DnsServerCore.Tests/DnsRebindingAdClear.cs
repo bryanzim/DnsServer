@@ -75,7 +75,8 @@ namespace DnsServerCore.Tests
             Assert.True(response.CheckingDisabled);
             DnsResourceRecord answer = Assert.Single(response.Answer);
             Assert.Equal(IPAddress.Parse("198.51.100.10"), ((DnsARecordData)answer.RDATA).Address);
-            Assert.Contains(response.EDNS.Options, option => option.Code == EDnsOptionCode.EXTENDED_DNS_ERROR);
+            EDnsExtendedDnsErrorOptionData ede = Assert.IsType<EDnsExtendedDnsErrorOptionData>(Assert.Single(response.EDNS.Options, option => option.Code == EDnsOptionCode.EXTENDED_DNS_ERROR).Data);
+            Assert.Equal(EDnsExtendedDnsErrorCode.Filtered, ede.InfoCode);
         }
 
         [Fact]

@@ -4,10 +4,12 @@ using DnsServerCore.Dns.Zones;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 using Xunit;
+using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 
 namespace DnsServerCore.Tests
 {
@@ -51,6 +53,15 @@ namespace DnsServerCore.Tests
         public AuthZoneInfo CreateZone(string zoneName)
         {
             AuthZoneInfo zone = Server.AuthZoneManager.CreatePrimaryZone(zoneName);
+            Assert.NotNull(zone);
+            return zone;
+        }
+
+        //ignoreSoaFailure: secondary without contacting a primary (for SyncZoneTransferRecords unit tests)
+        public async Task<AuthZoneInfo> CreateSecondaryZoneAsync(string zoneName)
+        {
+            NameServerAddress primary = new NameServerAddress(new IPEndPoint(IPAddress.Loopback, 1), DnsTransportProtocol.Tcp);
+            AuthZoneInfo zone = await Server.AuthZoneManager.CreateSecondaryZoneAsync(zoneName, [primary], DnsTransportProtocol.Tcp, null, false, true);
             Assert.NotNull(zone);
             return zone;
         }

@@ -2087,6 +2087,22 @@ namespace DnsServerCore
             return connectionAddress;
         }
 
+        //DNS Client AXFR import — RCODE and SOA bookend checks before ImportRecords
+        internal static void EnsureImportResponseSucceeded(DnsDatagram dnsResponse)
+        {
+            if (dnsResponse.RCODE != TechnitiumLibrary.Net.Dns.DnsResponseCode.NoError)
+                throw new DnsServerException("Cannot import records: DNS response RCODE was " + dnsResponse.RCODE.ToString() + ".");
+        }
+
+        internal static void EnsureValidAxfrImportShape(DnsDatagram dnsResponse, string zoneName)
+        {
+            if ((dnsResponse.Answer.Count < 2) ||
+                (dnsResponse.Answer[0].Type != DnsResourceRecordType.SOA) ||
+                !dnsResponse.Answer[0].Name.Equals(zoneName, StringComparison.OrdinalIgnoreCase) ||
+                !dnsResponse.Answer[dnsResponse.Answer.Count - 1].Equals(dnsResponse.Answer[0]))
+                throw new DnsServerException("Cannot import records via zone transfer: invalid AXFR response.");
+        }
+
         private IPEndPoint GetRemoteEndPoint(HttpContext context)
         {
             try

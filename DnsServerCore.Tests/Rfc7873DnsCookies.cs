@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Reflection;
 using System.Threading.Tasks;
 using DnsServerCore.Dns;
 using TechnitiumLibrary.Net.Dns;
@@ -301,6 +302,44 @@ namespace DnsServerCore.Tests
             byte[] option = Concat(clientCookie, serverCookie);
 
             Assert.Equal(DnsCookies.CookieCheck.Valid, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out _));
+        }
+
+        [Fact]
+        public void ServerCookieOlderThanOneHourIsBadCookie()
+        {
+            byte[] secret = Secret(12);
+            byte[] clientCookie = [71, 72, 73, 74, 75, 76, 77, 78];
+            byte[] serverCookie = DnsCookies.GenerateServerCookieAt(secret, clientCookie, IPAddress.Loopback, DateTime.UtcNow.AddMinutes(-61));
+            byte[] option = Concat(clientCookie, serverCookie);
+
+            Assert.Equal(DnsCookies.CookieCheck.BadCookie, DnsCookies.Inspect(Edns(option), IPAddress.Loopback, secret, out _, out byte[] response));
+            Assert.Equal(DnsCookies.SERVER_COOKIE_VERSION, response[8]);
+        }
+
+        [Fact]
+        public async Task ServerCookieOlderThanOneHourOverUdpIsBadCookie()
+        {
+            const string zone = "stale-cookie.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.74")));
+
+            byte[] clientCookie = [91, 92, 93, 94, 95, 96, 97, 98];
+            FieldInfo secretField = typeof(DnsServerCore.Dns.DnsServer).GetField("_dnsCookieSecret", BindingFlags.Instance | BindingFlags.NonPublic);
+            byte[] secret = Assert.IsType<byte[]>(secretField.GetValue(_dns.Server));
+            byte[] serverCookie = DnsCookies.GenerateServerCookieAt(secret, clientCookie, IPAddress.Loopback, DateTime.UtcNow.AddMinutes(-61));
+            DnsDatagram request = Query("www." + zone, CookieOption(Concat(clientCookie, serverCookie)));
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.BADCOOKIE, response.RCODE);
+        }
+
+        [Fact]
+        public async Task ZeroQuestionWithoutCookieIsFormatError()
+        {
+            DnsDatagram request = new DnsDatagram(9, false, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [], udpPayloadSize: 1232);
+            DnsDatagram response = await _dns.Server.ProcessRequestAsync(request, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+            Assert.Equal(DnsResponseCode.FormatError, response.RCODE);
         }
 
         [Fact]

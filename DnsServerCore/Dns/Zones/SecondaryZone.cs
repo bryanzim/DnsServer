@@ -66,6 +66,7 @@ namespace DnsServerCore.Dns.Zones
 
         bool _validateZone;
         bool _validationFailed;
+        bool _forceIxfrApplyFailureForTests;
 
         bool _resync;
         bool _resyncRequested; //guarded by _refreshTimerLock; sticky when TriggerResync races an in-flight refresh
@@ -229,6 +230,9 @@ namespace DnsServerCore.Dns.Zones
                 base.Dispose(disposing);
             }
         }
+
+        internal bool IsDisposed
+        { get { return _disposed; } }
 
         #endregion
 
@@ -558,13 +562,23 @@ namespace DnsServerCore.Dns.Zones
 
                         xfrResponse = xfrResponse.Join(); //join multi message response
 
+                        //Join can outlast a delete+recreate under the same name — refuse apply to a replacement apex
+                        if (_disposed)
+                            return (false, 0u);
+
                         if (doIXFR)
                         {
                             IReadOnlyList<DnsResourceRecord> historyRecords;
 
                             try
                             {
-                                historyRecords = _dnsServer.AuthZoneManager.SyncIncrementalZoneTransferRecords(_name, xfrResponse.Answer);
+                                if (_forceIxfrApplyFailureForTests)
+                                {
+                                    _forceIxfrApplyFailureForTests = false;
+                                    throw new DnsServerException("Forced IXFR apply failure for tests.");
+                                }
+
+                                historyRecords = _dnsServer.AuthZoneManager.SyncIncrementalZoneTransferRecords(_name, xfrResponse.Answer, this);
                             }
                             catch (Exception ex)
                             {
@@ -586,7 +600,7 @@ namespace DnsServerCore.Dns.Zones
                         }
                         else
                         {
-                            _dnsServer.AuthZoneManager.SyncZoneTransferRecords(_name, xfrResponse.Answer);
+                            _dnsServer.AuthZoneManager.SyncZoneTransferRecords(_name, xfrResponse.Answer, this);
 
                             if (_disposed)
                                 return (false, 0u);
@@ -1228,6 +1242,53 @@ namespace DnsServerCore.Dns.Zones
         {
             _expiry = expiry;
             _isExpired = isExpiredFlag;
+        }
+
+        internal Task ValidateZoneForTestsAsync(CancellationToken cancellationToken = default)
+        {
+            return ValidateZoneAsync(cancellationToken);
+        }
+
+        internal byte[] ComputeSimpleZoneDigestForTests(ZoneMdHashAlgorithm hashAlgorithm)
+        {
+            using MemoryStream hashStream = new MemoryStream(4096);
+            SerializeZoneTo(hashStream);
+            hashStream.Position = 0;
+
+            return hashAlgorithm switch
+            {
+                ZoneMdHashAlgorithm.SHA384 => SHA384.HashData(hashStream),
+                ZoneMdHashAlgorithm.SHA512 => SHA512.HashData(hashStream),
+                _ => throw new NotSupportedException("Unsupported ZONEMD hash algorithm: " + hashAlgorithm)
+            };
+        }
+
+        //returns whether TriggerRefresh armed the timer or queued a follow-up; cancels the timer so a live refresh does not race the assertion
+        internal bool ConsumeRefreshTimerTriggeredForTests()
+        {
+            lock (_refreshTimerLock)
+            {
+                bool triggered = _refreshTimerTriggered || _refreshPending;
+                _refreshTimerTriggered = false;
+                _refreshPending = false;
+                _refreshTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                return triggered;
+            }
+        }
+
+        internal bool IsRefreshInProgressForTests
+        {
+            get
+            {
+                lock (_refreshTimerLock)
+                    return _refreshInProgress;
+            }
+        }
+
+        //next SyncIncrementalZoneTransferRecords path throws once so refresh retries with AXFR
+        internal void ForceNextIxfrApplyFailureForTests()
+        {
+            _forceIxfrApplyFailureForTests = true;
         }
 
         public virtual bool ValidateZone
