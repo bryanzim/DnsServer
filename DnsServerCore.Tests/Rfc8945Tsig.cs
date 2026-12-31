@@ -109,6 +109,96 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task BadKeyWithZeroLengthMacIsBadKey()
+        {
+            const string zone = "tsig-badkey-zero-mac.example";
+            const string keyName = "zero-mac-key.example";
+            _dns.CreateZone(zone);
+
+            TsigKey clientKey = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                DnsDatagram request = Query(zone);
+                ulong timeSigned = (ulong)(DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds;
+                byte[] mac = Array.Empty<byte>();
+                DnsDatagram signed = new DnsDatagram(request.Identifier, false, request.OPCODE, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, null, null, [
+                    new DnsResourceRecord(keyName, DnsResourceRecordType.TSIG, DnsClass.ANY, 0, new DnsTSIGRecordData(clientKey.AlgorithmName, timeSigned, 300, mac, request.Identifier, DnsTsigError.NoError, Array.Empty<byte>()))
+                ]);
+                DnsDatagram parsed = Read(Write(signed));
+
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(parsed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
+                Assert.Equal(DnsTsigError.BADKEY, response.TsigError);
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
+        }
+
+        [Fact]
+        public async Task TsigTimeJustInsideFudgeIsAccepted()
+        {
+            await AssertTsigTimeVerdict(DnsTsigError.NoError, DateTime.UtcNow.AddSeconds(-299), 300);
+        }
+
+        [Fact]
+        public async Task TsigTimeJustPastFudgeIsBadTime()
+        {
+            await AssertTsigTimeVerdict(DnsTsigError.BADTIME, DateTime.UtcNow.AddSeconds(-601), 300);
+        }
+
+        [Fact]
+        public async Task TsigTimeJustBeyondFutureFudgeIsBadTime()
+        {
+            await AssertTsigTimeVerdict(DnsTsigError.BADTIME, DateTime.UtcNow.AddSeconds(301), 300);
+        }
+
+        async Task AssertTsigTimeVerdict(DnsTsigError expectedError, DateTime utcTime, ushort fudge)
+        {
+            string suffix = Guid.NewGuid().ToString("n")[..8];
+            string zone = "tsig-fudge-" + suffix + ".example";
+            string keyName = "fudge-key-" + suffix + ".example";
+            _dns.CreateZone(zone);
+
+            TsigKey key = new TsigKey(keyName, Convert.ToBase64String(new byte[32]), TsigAlgorithm.HMAC_SHA256);
+            IReadOnlyDictionary<string, TsigKey> previous = _dns.Server.TsigKeys;
+            _dns.Server.TsigKeys = new Dictionary<string, TsigKey>(StringComparer.OrdinalIgnoreCase) { [keyName] = key };
+
+            try
+            {
+                DnsDatagram request = Query(zone);
+                ulong timeSigned = (ulong)(utcTime - DateTime.UnixEpoch).TotalSeconds;
+                byte[] mac = ComputeRequestMac(request, key, timeSigned, fudge);
+                DnsDatagram signed = new DnsDatagram(request.Identifier, false, request.OPCODE, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, null, null, [
+                    new DnsResourceRecord(key.KeyName, DnsResourceRecordType.TSIG, DnsClass.ANY, 0, new DnsTSIGRecordData(key.AlgorithmName, timeSigned, fudge, mac, request.Identifier, DnsTsigError.NoError, Array.Empty<byte>()))
+                ]);
+                DnsDatagram parsed = Read(Write(signed));
+
+                DnsDatagram response = await _dns.Server.ProcessRequestAsync(parsed, new IPEndPoint(IPAddress.Loopback, 5353), DnsTransportProtocol.Udp, true);
+
+                if (expectedError == DnsTsigError.NoError)
+                {
+                    Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                    Assert.Equal(DnsTsigError.NoError, response.TsigError);
+                }
+                else
+                {
+                    Assert.Equal(DnsResponseCode.NotAuth, response.RCODE);
+                    Assert.Equal(expectedError, response.TsigError);
+                }
+            }
+            finally
+            {
+                _dns.Server.TsigKeys = previous;
+            }
+        }
+
+        [Fact]
         public async Task ExpiredTsigTimeIsBadTime()
         {
             const string zone = "tsig-badtime.example";

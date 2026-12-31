@@ -644,6 +644,34 @@ namespace DnsServerCore.Dns.Zones
             _isExpired = isExpiredFlag;
         }
 
+        //bypasses the port-53 guard so refresh tests can point at an ephemeral mock primary
+        internal void SetPrimaryNameServerAddressesForTests(IReadOnlyList<NameServerAddress> addresses)
+        {
+            _primaryNameServerAddresses = addresses;
+        }
+
+        //returns whether TriggerRefresh armed the timer or queued a follow-up; cancels the timer so a live refresh does not race the assertion
+        internal bool ConsumeRefreshTimerTriggeredForTests()
+        {
+            lock (_refreshTimerLock)
+            {
+                bool triggered = _refreshTimerTriggered || _refreshPending;
+                _refreshTimerTriggered = false;
+                _refreshPending = false;
+                _refreshTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                return triggered;
+            }
+        }
+
+        internal bool IsRefreshInProgressForTests
+        {
+            get
+            {
+                lock (_refreshTimerLock)
+                    return _refreshInProgress;
+            }
+        }
+
         public override bool IsActive
         {
             get { return !Disabled && !IsExpired; }

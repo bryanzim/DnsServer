@@ -322,6 +322,19 @@ namespace DnsServerCore.Dns.ZoneManagers
             SaveZoneFile(restored.Name);
         }
 
+        private void AlignCatalogMemberZoneType(CatalogZone catalogZone, string memberZoneName, AuthZoneType zoneType)
+        {
+            try
+            {
+                catalogZone.SetZoneTypeProperty(memberZoneName, zoneType);
+                SaveZoneFile(catalogZone.Name);
+            }
+            catch (Exception ex)
+            {
+                _dnsServer.LogManager.Write(ex);
+            }
+        }
+
         private void ClearPendingZoneSave(string zoneName, string tmpZoneFile)
         {
             zoneName = zoneName.ToLowerInvariant();
@@ -2208,6 +2221,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                                     catch
                                     {
                                         RelinkRestoredCatalogMember(memberZoneInfo.Name, memberCatalogName);
+                                        //catalog zone-type still says Primary — align with restored Secondary
+                                        AlignCatalogMemberZoneType(newCatalogZone, memberZoneInfo.Name, AuthZoneType.Secondary);
                                         throw;
                                     }
                                 }
@@ -2233,6 +2248,8 @@ namespace DnsServerCore.Dns.ZoneManagers
                                     catch
                                     {
                                         RelinkRestoredCatalogMember(memberZoneInfo.Name, memberCatalogName);
+                                        //restore catalog zone-type to match the still-SecondaryForwarder member
+                                        AlignCatalogMemberZoneType(newCatalogZone, memberZoneInfo.Name, AuthZoneType.SecondaryForwarder);
                                         throw;
                                     }
                                 }
@@ -3058,7 +3075,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                         case DnsResourceRecordType.NSEC:
                         case DnsResourceRecordType.NSEC3PARAM:
                         case DnsResourceRecordType.NSEC3:
-                            break; //skip DNSSEC records
+                            break; //DNSSEC is managed via sign/unsign APIs (DeleteRecords rejects these types)
 
                         default:
                             authZone.DeleteRecords(recordType);
@@ -3168,7 +3185,34 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             static bool SameRecordData(DnsResourceRecord left, DnsResourceRecord right)
             {
-                return (left.Type == right.Type) && (left.Class == right.Class) && left.Name.Equals(right.Name, StringComparison.OrdinalIgnoreCase) && left.RDATA.Equals(right.RDATA);
+                if ((left.Class != right.Class) || !left.Name.Equals(right.Name, StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                if ((left.Type == right.Type) && left.RDATA.Equals(right.RDATA))
+                    return true;
+
+                //RFC 5936 glue dedup: IPv4 A and IPv4-mapped AAAA are the same address
+                IPAddress leftAddress = GetGlueAddress(left);
+                IPAddress rightAddress = GetGlueAddress(right);
+                if ((leftAddress is null) || (rightAddress is null))
+                    return false;
+
+                return DnsServer.SameAddress(leftAddress, rightAddress);
+            }
+
+            static IPAddress GetGlueAddress(DnsResourceRecord record)
+            {
+                switch (record.Type)
+                {
+                    case DnsResourceRecordType.A:
+                        return (record.RDATA as DnsARecordData)?.Address;
+
+                    case DnsResourceRecordType.AAAA:
+                        return (record.RDATA as DnsAAAARecordData)?.Address;
+
+                    default:
+                        return null;
+                }
             }
         }
 
@@ -3242,7 +3286,16 @@ namespace DnsServerCore.Dns.ZoneManagers
             return CondenseIncrementalZoneTransferRecords(zoneName, clientSoaRecord, xfrRecords);
         }
 
-        public void SyncZoneTransferRecords(string zoneName, IReadOnlyList<DnsResourceRecord> xfrRecords)
+        static void EnsureExpectedSecondaryApex(string zoneName, ApexZone apexZone, object expectedSecondary, string transferKind)
+        {
+            if (expectedSecondary is null)
+                return;
+
+            if (expectedSecondary is not SecondaryZone expected || expected.IsDisposed || !ReferenceEquals(apexZone, expected))
+                throw new InvalidOperationException("Cannot apply " + transferKind + " records: the secondary zone was replaced or disposed: " + zoneName);
+        }
+
+        public void SyncZoneTransferRecords(string zoneName, IReadOnlyList<DnsResourceRecord> xfrRecords, object expectedSecondary = null)
         {
             if ((xfrRecords.Count < 2) || (xfrRecords[0].Type != DnsResourceRecordType.SOA) || !xfrRecords[0].Name.Equals(zoneName, StringComparison.OrdinalIgnoreCase) || !xfrRecords[xfrRecords.Count - 1].Equals(xfrRecords[0]))
                 throw new DnsServerException("Invalid AXFR response was received.");
@@ -3253,6 +3306,8 @@ namespace DnsServerCore.Dns.ZoneManagers
             //in-flight XFR from a disposed/replaced Secondary must not mutate a new apex under the same name
             if (apexZone is not SecondaryZone)
                 throw new InvalidOperationException("Cannot apply zone transfer records to a non-secondary zone: " + zoneName);
+
+            EnsureExpectedSecondaryApex(zoneName, apexZone, expectedSecondary, "zone transfer");
 
             Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> xfrRecordsGroupedByDomain = DnsResourceRecord.GroupRecords(xfrRecords, true);
 
@@ -3347,7 +3402,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             SaveZoneFile(apexZone.Name);
         }
 
-        public IReadOnlyList<DnsResourceRecord> SyncIncrementalZoneTransferRecords(string zoneName, IReadOnlyList<DnsResourceRecord> xfrRecords)
+        public IReadOnlyList<DnsResourceRecord> SyncIncrementalZoneTransferRecords(string zoneName, IReadOnlyList<DnsResourceRecord> xfrRecords, object expectedSecondary = null)
         {
             if ((xfrRecords.Count < 2) || (xfrRecords[0].Type != DnsResourceRecordType.SOA) || !xfrRecords[0].Name.Equals(zoneName, StringComparison.OrdinalIgnoreCase) || !xfrRecords[xfrRecords.Count - 1].Equals(xfrRecords[0]))
                 throw new DnsServerException("Invalid IXFR/AXFR response was received.");
@@ -3355,7 +3410,7 @@ namespace DnsServerCore.Dns.ZoneManagers
             if ((xfrRecords.Count < 4) || (xfrRecords[1].Type != DnsResourceRecordType.SOA))
             {
                 //received AXFR response
-                SyncZoneTransferRecords(zoneName, xfrRecords);
+                SyncZoneTransferRecords(zoneName, xfrRecords, expectedSecondary);
                 return Array.Empty<DnsResourceRecord>();
             }
 
@@ -3364,6 +3419,8 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             if (apexZone is not SecondaryZone)
                 throw new InvalidOperationException("Cannot apply incremental zone transfer records to a non-secondary zone: " + zoneName);
+
+            EnsureExpectedSecondaryApex(zoneName, apexZone, expectedSecondary, "incremental zone transfer");
 
             IReadOnlyList<DnsResourceRecord> soaRecords = apexZone.GetRecords(DnsResourceRecordType.SOA);
             if (soaRecords.Count != 1)
@@ -3479,6 +3536,9 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             foreach (IncrementalDifference difference in differences)
             {
+                //abort if this secondary was replaced while applying a long multi-difference IXFR
+                EnsureExpectedSecondaryApex(zoneName, apexZone, expectedSecondary, "incremental zone transfer");
+
                 if (difference.DeletedRecords.Count > 0)
                 {
                     foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> deletedEntry in DnsResourceRecord.GroupRecords(difference.DeletedRecords))
@@ -3908,7 +3968,8 @@ namespace DnsServerCore.Dns.ZoneManagers
             bool signedPrimary = (apexZone is PrimaryZone) && (apexZone.DnssecStatus != AuthZoneDnssecStatus.Unsigned);
             uint expire = apexZone.GetZoneSoaExpire();
 
-            foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> zoneEntry in DnsResourceRecord.GroupRecords(records))
+            //deduplicate so AXFR SOA bookends pass the singleton SOA check
+            foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> zoneEntry in DnsResourceRecord.GroupRecords(records, true))
             {
                 bool atApex = apexZone.Name.Equals(zoneEntry.Key, StringComparison.OrdinalIgnoreCase);
 
@@ -4071,7 +4132,7 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             if (overwriteZone)
             {
-                //remove all existing records from the zone
+                //remove all existing records from the zone (SOA/DNSSEC retained — see DeleteAllRecords)
                 DeleteAllRecords(zoneName);
 
                 overwriteRecords = true; //set to true for optimization
@@ -4079,7 +4140,8 @@ namespace DnsServerCore.Dns.ZoneManagers
 
             List<DnsResourceRecord> soaRRSet = null;
 
-            foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> zoneEntry in DnsResourceRecord.GroupRecords(records))
+            //deduplicate so AXFR SOA bookends (RFC 5936) collapse to a single apex SOA
+            foreach (KeyValuePair<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> zoneEntry in DnsResourceRecord.GroupRecords(records, true))
             {
                 if (zoneName.Equals(zoneEntry.Key, StringComparison.OrdinalIgnoreCase))
                 {
@@ -4537,7 +4599,7 @@ namespace DnsServerCore.Dns.ZoneManagers
                                     {
                                         foreach (EDnsOption option in request.EDNS.Options)
                                         {
-                                            if ((option.Code == EDnsOptionCode.EDNS_EXPIRE) && (option.Data is EDnsExpireOptionData expireOptionData) && (expireOptionData.Expire is null))
+                                            if ((option.Code == EDnsOptionCode.EDNS_EXPIRE) && (option.Data is EDnsExpireOptionData))
                                             {
                                                 if (zone is PrimaryZone primaryZone)
                                                 {

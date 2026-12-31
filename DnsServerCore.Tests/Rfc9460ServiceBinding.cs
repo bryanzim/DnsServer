@@ -109,6 +109,39 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task ServiceModeDotTargetUsesOwnerAddresses()
+        {
+            const string zone = "svcb-dot-owner.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone);
+            _dns.Set(zone, name, DnsResourceRecordType.SVCB, new DnsSVCBRecordData(1, ".", new Dictionary<DnsSvcParamKey, DnsSvcParamValue>()));
+            _dns.Add(zone, name, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.94")));
+            _dns.Add(zone, name, DnsResourceRecordType.AAAA, new DnsAAAARecordData(IPAddress.Parse("2001:db8::94")));
+
+            DnsDatagram response = await _dns.QueryAsync(name, DnsResourceRecordType.SVCB);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.NotNull(DnsTest.Find(response.Additional, DnsResourceRecordType.A, name));
+            Assert.NotNull(DnsTest.Find(response.Additional, DnsResourceRecordType.AAAA, name));
+        }
+
+        [Fact]
+        public async Task HttpsRecordIsNotReturnedForSvcbQuery()
+        {
+            const string zone = "svcb-https-only.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone);
+            _dns.Set(zone, name, DnsResourceRecordType.HTTPS, new DnsSVCBRecordData(1, ".", new Dictionary<DnsSvcParamKey, DnsSvcParamValue>()));
+
+            DnsDatagram response = await _dns.QueryAsync(name, DnsResourceRecordType.SVCB);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.Null(DnsTest.Find(response.Answer, DnsResourceRecordType.SVCB, name));
+            Assert.Null(DnsTest.Find(response.Answer, DnsResourceRecordType.HTTPS, name));
+            Assert.NotNull(DnsTest.Find(response.Authority, DnsResourceRecordType.SOA, zone));
+        }
+
+        [Fact]
         public async Task AliasModeDotMeansTheServiceIsUnavailable()
         {
             const string zone = "svcb-dot.example";

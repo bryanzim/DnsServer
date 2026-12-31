@@ -284,6 +284,9 @@ namespace Dns64
             if (request.DnssecOk)
                 return Task.FromResult<DnsDatagram>(null);
 
+            if (request.Question.Count != 1)
+                return Task.FromResult<DnsDatagram>(null);
+
             DnsQuestionRecord question = request.Question[0];
             if ((question.Type != DnsResourceRecordType.PTR) || !question.Name.EndsWith(".ip6.arpa", StringComparison.OrdinalIgnoreCase))
                 return Task.FromResult<DnsDatagram>(null);
@@ -319,6 +322,23 @@ namespace Dns64
                 return Task.FromResult<DnsDatagram>(null);
 
             IPAddress ipv4Address = ipv6Address.MapToIPv4(dns64Prefix.PrefixLength);
+
+            //mirror forward synthesis: longest-match IPv4 key (null = excluded) and MayEmbedIpv4 for 64:ff9b::/96
+            NetworkAddress ipv4Network = null;
+            NetworkAddress forwardPrefix = null;
+
+            foreach (KeyValuePair<NetworkAddress, NetworkAddress> dns64PrefixEntry in group.Dns64PrefixMap)
+            {
+                if (dns64PrefixEntry.Key.Contains(ipv4Address) && ((ipv4Network is null) || (dns64PrefixEntry.Key.PrefixLength > ipv4Network.PrefixLength)))
+                {
+                    ipv4Network = dns64PrefixEntry.Key;
+                    forwardPrefix = dns64PrefixEntry.Value;
+                }
+            }
+
+            if ((forwardPrefix is null) || !forwardPrefix.Equals(dns64Prefix) || !MayEmbedIpv4(ipv4Address, dns64Prefix))
+                return Task.FromResult<DnsDatagram>(null);
+
             IReadOnlyList<DnsResourceRecord> answer = new DnsResourceRecord[] { new DnsResourceRecord(question.Name, DnsResourceRecordType.CNAME, question.Class, 600, new DnsCNAMERecordData(ipv4Address.GetReverseDomain())) };
 
             return Task.FromResult(new DnsDatagram(request.Identifier, true, request.OPCODE, true, false, request.RecursionDesired, isRecursionAllowed, false, request.CheckingDisabled, DnsResponseCode.NoError, request.Question, answer));

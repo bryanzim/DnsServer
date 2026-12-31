@@ -1524,6 +1524,13 @@ namespace DnsServerCore.Dhcp
             }
         }
 
+        //test hook: bind a synthetic interface without ActivateScope / FindInterface
+        internal void SetInterfaceForTests(IPAddress interfaceAddress, int interfaceIndex)
+        {
+            _interfaceAddress = interfaceAddress;
+            _interfaceIndex = interfaceIndex;
+        }
+
         internal void RemoveExpiredOffers()
         {
             DateTime utcNow = DateTime.UtcNow;

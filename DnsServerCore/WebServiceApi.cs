@@ -32,6 +32,7 @@ using System.Threading.Tasks;
 using TechnitiumLibrary;
 using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
+using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 using TechnitiumLibrary.Net.Http.Client;
 using TechnitiumLibrary.Net.Proxy;
@@ -332,6 +333,8 @@ namespace DnsServerCore
 
                 if (importResponse)
                 {
+                    DnsWebService.EnsureImportResponseSucceeded(dnsResponse);
+
                     bool isZoneImport = false;
 
                     if (type == DnsResourceRecordType.AXFR)
@@ -395,7 +398,29 @@ namespace DnsServerCore
 
                     if (type == DnsResourceRecordType.AXFR)
                     {
-                        _dnsWebService._dnsServer.AuthZoneManager.SyncZoneTransferRecords(zoneInfo.Name, dnsResponse.Answer);
+                        //primary import — SyncZoneTransferRecords is secondary-only
+                        DnsWebService.EnsureValidAxfrImportShape(dnsResponse, zoneInfo.Name);
+
+                        List<DnsResourceRecord> importRecords = new List<DnsResourceRecord>(dnsResponse.Answer.Count);
+
+                        foreach (DnsResourceRecord record in dnsResponse.Answer)
+                        {
+                            if (record.Name.Equals(zoneInfo.Name, StringComparison.OrdinalIgnoreCase) || record.Name.EndsWith("." + zoneInfo.Name, StringComparison.OrdinalIgnoreCase) || (zoneInfo.Name.Length == 0))
+                            {
+                                record.RemoveExpiry();
+                                record.Tag = null; //remove cache zone record info
+
+                                importRecords.Add(record);
+
+                                if (record.Type == DnsResourceRecordType.NS)
+                                    record.SyncGlueRecords(dnsResponse.Additional);
+                            }
+                        }
+
+                        if (importRecords.Count < 2)
+                            throw new DnsServerException("Cannot import records via zone transfer: no in-bailiwick records were found.");
+
+                        _dnsWebService._dnsServer.AuthZoneManager.ImportRecords(zoneInfo.Name, importRecords, true, true, true);
                     }
                     else
                     {

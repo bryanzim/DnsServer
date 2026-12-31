@@ -2,7 +2,10 @@ using DnsServerCore.Dns;
 using DnsServerCore.Dns.Zones;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
+using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
 using DnsResponseCode = TechnitiumLibrary.Net.Dns.DnsResponseCode;
@@ -125,6 +128,22 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public async Task CnameQtypeStopsWithoutChasingTheTarget()
+        {
+            const string zone = "cname-qtype.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone);
+            _dns.Set(zone, name, DnsResourceRecordType.CNAME, new DnsCNAMERecordData("target." + zone));
+            _dns.Add(zone, "target." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.99")));
+
+            DnsDatagram response = await _dns.QueryAsync(name, DnsResourceRecordType.CNAME);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.NotNull(DnsTest.Find(response.Answer, DnsResourceRecordType.CNAME, name));
+            Assert.Null(DnsTest.Find(response.Answer, DnsResourceRecordType.A, "target." + zone));
+        }
+
+        [Fact]
         public async Task NameBelowAnNsCutIsAReferral()
         {
             const string zone = "referral.example";
@@ -140,6 +159,26 @@ namespace DnsServerCore.Tests
             DnsResourceRecord ns = DnsTest.Find(response.Authority, DnsResourceRecordType.NS, "delegated." + zone);
             Assert.NotNull(ns);
             Assert.Equal("ns1.example.net", ((DnsNSRecordData)ns.RDATA).NameServer, ignoreCase: true);
+            Assert.Null(DnsTest.Find(response.Authority, DnsResourceRecordType.SOA, zone));
+        }
+
+        [Fact]
+        public async Task DelegationPointNsQueryIsAReferralLikeSubordinateA()
+        {
+            const string zone = "delegation-ns-aa.example";
+            const string delegation = "delegated." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, delegation, DnsResourceRecordType.NS, new DnsNSRecordData("ns1.example.net"));
+
+            DnsDatagram nsResponse = await _dns.QueryAsync(delegation, DnsResourceRecordType.NS);
+            DnsDatagram aResponse = await _dns.QueryAsync("host." + delegation, DnsResourceRecordType.A);
+
+            Assert.Equal(DnsResponseCode.NoError, nsResponse.RCODE);
+            Assert.False(nsResponse.AuthoritativeAnswer, DnsTest.Describe(nsResponse));
+            Assert.NotNull(DnsTest.Find(nsResponse.Authority, DnsResourceRecordType.NS, delegation));
+
+            Assert.Equal(DnsResponseCode.NoError, aResponse.RCODE);
+            Assert.False(aResponse.AuthoritativeAnswer, DnsTest.Describe(aResponse));
         }
 
         [Fact]
@@ -158,6 +197,41 @@ namespace DnsServerCore.Tests
             DnsResourceRecord ns = DnsTest.Find(response.Authority, DnsResourceRecordType.NS, "delegated." + zone);
             Assert.NotNull(ns);
             Assert.Equal("ns1.example.net", ((DnsNSRecordData)ns.RDATA).NameServer, ignoreCase: true);
+        }
+
+        [Fact]
+        public async Task DsQueryAtTheDelegationNameIsAuthoritative()
+        {
+            //RFC 4035 §3.1.4.1: QTYPE=DS at the delegation name is answered from the parent (AA), not a referral
+            const string zone = "ds-at-cut.example";
+            const string delegation = "delegated." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, delegation, DnsResourceRecordType.NS, new DnsNSRecordData("ns1.example.net"));
+            _dns.Add(zone, delegation, DnsResourceRecordType.DS, new DnsDSRecordData(12345, DnssecAlgorithm.ED25519, DnssecDigestType.SHA256, new byte[32]));
+
+            DnsDatagram withDs = await _dns.QueryAsync(delegation, DnsResourceRecordType.DS);
+            Assert.Equal(DnsResponseCode.NoError, withDs.RCODE);
+            Assert.True(withDs.AuthoritativeAnswer, DnsTest.Describe(withDs));
+            Assert.NotNull(DnsTest.Find(withDs.Answer, DnsResourceRecordType.DS, delegation));
+            Assert.Null(DnsTest.Find(withDs.Authority, DnsResourceRecordType.NS, delegation));
+        }
+
+        [Fact]
+        public async Task DsNodataAtTheDelegationNameIsAuthoritative()
+        {
+            //RFC 4035 §3.1.4.1: DS NODATA at the cut is still AA (parent-side proof / SOA)
+            const string zone = "ds-nodata-cut.example";
+            const string delegation = "delegated." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, delegation, DnsResourceRecordType.NS, new DnsNSRecordData("ns1.example.net"));
+
+            DnsDatagram response = await _dns.QueryAsync(delegation, DnsResourceRecordType.DS);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.True(response.AuthoritativeAnswer, DnsTest.Describe(response));
+            Assert.Empty(response.Answer);
+            Assert.NotNull(DnsTest.Find(response.Authority, DnsResourceRecordType.SOA, zone));
+            Assert.Null(DnsTest.Find(response.Authority, DnsResourceRecordType.NS, delegation));
         }
 
         [Fact]
@@ -225,11 +299,11 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
-        public void ZoneTransferRefusesCnameBesideAnotherType()
+        public async Task ZoneTransferRefusesCnameBesideAnotherType()
         {
             const string zone = "cname-axfr.example";
             const string name = "www." + zone;
-            _dns.CreateZone(zone);
+            await _dns.CreateSecondaryZoneAsync(zone);
             DnsResourceRecord soa = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
 
             DnsServerException error = Assert.Throws<DnsServerException>(() => _dns.Server.AuthZoneManager.SyncZoneTransferRecords(zone, new DnsResourceRecord[]
@@ -246,23 +320,31 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
-        public void ZoneTransferLeavesExistingRecordsUnchangedWhenACnameIsIllegal()
+        public async Task ZoneTransferLeavesExistingRecordsUnchangedWhenACnameIsIllegal()
         {
             const string zone = "cname-axfr-keep.example";
             const string stay = "stay." + zone;
             const string removed = "removed." + zone;
             const string name = "www." + zone;
-            _dns.CreateZone(zone);
-            _dns.Add(zone, stay, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.1")));
-            _dns.Add(zone, removed, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.2")));
+            await _dns.CreateSecondaryZoneAsync(zone);
 
             DnsResourceRecord soa = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.SOA)[0];
             DnsSOARecordData soaData = (DnsSOARecordData)soa.RDATA;
+            DnsResourceRecord ns = new DnsResourceRecord(zone, DnsResourceRecordType.NS, DnsClass.IN, 300, new DnsNSRecordData("ns.example"));
+            _dns.Server.AuthZoneManager.SyncZoneTransferRecords(zone, [
+                soa,
+                ns,
+                new DnsResourceRecord(stay, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.1"))),
+                new DnsResourceRecord(removed, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.2"))),
+                soa
+            ]);
+
             DnsResourceRecord updated = new DnsResourceRecord(soa.Name, DnsResourceRecordType.SOA, soa.Class, soa.TTL, new DnsSOARecordData(soaData.PrimaryNameServer, soaData.ResponsiblePerson, soaData.Serial + 1, soaData.Refresh, soaData.Retry, soaData.Expire, soaData.Minimum));
 
             DnsServerException error = Assert.Throws<DnsServerException>(() => _dns.Server.AuthZoneManager.SyncZoneTransferRecords(zone, new DnsResourceRecord[]
             {
                 updated,
+                ns,
                 new DnsResourceRecord(stay, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.9"))),
                 new DnsResourceRecord(name, DnsResourceRecordType.CNAME, DnsClass.IN, 300, new DnsCNAMERecordData("other.example")),
                 new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.8"))),
@@ -731,6 +813,162 @@ namespace DnsServerCore.Tests
             IReadOnlyList<DnsResourceRecord> forwarders = _dns.Server.AuthZoneManager.GetRecords(zone, zone, DnsResourceRecordType.FWD);
             Assert.Single(forwarders);
             Assert.Equal("192.0.2.68", ((DnsForwarderRecordData)forwarders[0].RDATA).Forwarder);
+        }
+
+        [Fact]
+        public async Task StubZoneRefreshTimerSyncsSoaAndNsFromThePrimary()
+        {
+            //RFC 1034/1035 stub: refresh probes SOA then syncs NS (+ glue) from the primary
+            const string zone = "stub-refresh.example";
+            using Socket listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            listener.Listen(8);
+            int port = ((IPEndPoint)listener.LocalEndPoint).Port;
+            using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+            DnsResourceRecord newSoa = new DnsResourceRecord(zone, DnsResourceRecordType.SOA, DnsClass.IN, 900, new DnsSOARecordData("ns1." + zone, "hostmaster.example", 2, 900, 300, 604800, 900));
+            DnsResourceRecord ns = new DnsResourceRecord(zone, DnsResourceRecordType.NS, DnsClass.IN, 900, new DnsNSRecordData("ns1." + zone));
+            DnsResourceRecord glue = new DnsResourceRecord("ns1." + zone, DnsResourceRecordType.A, DnsClass.IN, 900, new DnsARecordData(IPAddress.Parse("192.0.2.53")));
+            Task serve = ServeStubPrimaryAsync(listener, newSoa, ns, glue, cts.Token);
+
+            AuthZoneInfo info = await _dns.Server.AuthZoneManager.CreateStubZoneAsync(zone, [new NameServerAddress(new IPEndPoint(IPAddress.Loopback, 1), DnsTransportProtocol.Tcp)], true);
+            StubZone stub = Assert.IsType<StubZone>(info.ApexZone);
+            DateTime idleDeadline = DateTime.UtcNow.AddSeconds(15);
+            while (stub.IsRefreshInProgressForTests && (DateTime.UtcNow < idleDeadline))
+                await Task.Delay(50);
+            stub.ConsumeRefreshTimerTriggeredForTests();
+
+            stub.SetPrimaryNameServerAddressesForTests([new NameServerAddress(new IPEndPoint(IPAddress.Loopback, port), DnsTransportProtocol.Tcp)]);
+            stub.SetExpiryStateForTests(DateTime.UtcNow.AddHours(1), false);
+            stub.TriggerRefresh(0);
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(30);
+            uint serial = 0;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!stub.IsRefreshInProgressForTests)
+                {
+                    IReadOnlyList<DnsResourceRecord> soaRecords = stub.GetRecords(DnsResourceRecordType.SOA);
+                    if (soaRecords.Count > 0)
+                    {
+                        serial = ((DnsSOARecordData)soaRecords[0].RDATA).Serial;
+                        if ((serial == 2u) && (stub.GetRecords(DnsResourceRecordType.NS).Count > 0))
+                            break;
+                    }
+                }
+
+                await Task.Delay(50);
+            }
+
+            try
+            {
+                Assert.False(stub.IsRefreshInProgressForTests);
+                Assert.Equal(2u, serial);
+                Assert.Contains(stub.GetRecords(DnsResourceRecordType.NS), record => ((DnsNSRecordData)record.RDATA).NameServer.Equals("ns1." + zone, StringComparison.OrdinalIgnoreCase));
+            }
+            finally
+            {
+                cts.Cancel();
+                try { await serve; } catch (OperationCanceledException) { } catch (SocketException) { }
+            }
+        }
+
+        static async Task ServeStubPrimaryAsync(Socket listener, DnsResourceRecord soa, DnsResourceRecord ns, DnsResourceRecord glue, CancellationToken cancellationToken)
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                Socket client;
+                try
+                {
+                    client = await listener.AcceptAsync(cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using (client)
+                        {
+                            while (!cancellationToken.IsCancellationRequested)
+                            {
+                                DnsDatagram request = await ReadTcpDnsAsync(client, cancellationToken);
+                                if (request is null)
+                                    return;
+
+                                DnsDatagram response;
+                                DnsResourceRecordType type = request.Question[0].Type;
+                                if (type == DnsResourceRecordType.SOA)
+                                {
+                                    response = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, [soa]);
+                                }
+                                else if (type == DnsResourceRecordType.NS)
+                                {
+                                    response = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, true, false, request.RecursionDesired, false, false, false, DnsResponseCode.NoError, request.Question, [ns], null, [glue]);
+                                }
+                                else
+                                {
+                                    response = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, false, false, false, DnsResponseCode.Refused, request.Question);
+                                }
+
+                                await WriteTcpDnsAsync(client, response, cancellationToken);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        //client closed or cancelled
+                    }
+                }, cancellationToken);
+            }
+        }
+
+        static async Task<DnsDatagram> ReadTcpDnsAsync(Socket socket, CancellationToken cancellationToken)
+        {
+            byte[] lengthBuffer = new byte[2];
+            if (!await ReadExactAsync(socket, lengthBuffer, cancellationToken))
+                return null;
+
+            int length = (lengthBuffer[0] << 8) | lengthBuffer[1];
+            if (length < 12)
+                return null;
+
+            byte[] message = new byte[length];
+            if (!await ReadExactAsync(socket, message, cancellationToken))
+                return null;
+
+            using MemoryStream stream = new MemoryStream(message);
+            return DnsDatagram.ReadFrom(stream);
+        }
+
+        static async Task WriteTcpDnsAsync(Socket socket, DnsDatagram response, CancellationToken cancellationToken)
+        {
+            using MemoryStream stream = new MemoryStream();
+            stream.Position = 2;
+            response.WriteTo(stream);
+            int length = (int)stream.Position - 2;
+            stream.Position = 0;
+            stream.WriteByte((byte)(length >> 8));
+            stream.WriteByte((byte)length);
+            await socket.SendAsync(stream.ToArray().AsMemory(0, length + 2), SocketFlags.None, cancellationToken);
+        }
+
+        static async Task<bool> ReadExactAsync(Socket socket, byte[] buffer, CancellationToken cancellationToken)
+        {
+            int offset = 0;
+            while (offset < buffer.Length)
+            {
+                int read = await socket.ReceiveAsync(buffer.AsMemory(offset), SocketFlags.None, cancellationToken);
+                if (read == 0)
+                    return false;
+
+                offset += read;
+            }
+
+            return true;
         }
     }
 }

@@ -41,6 +41,7 @@ namespace DnsServerCore.Tests
 
             DnsHINFORecordData hinfo = Assert.IsType<DnsHINFORecordData>(response.Answer[0].RDATA);
             Assert.Equal("RFC8482", hinfo.CPU);
+            Assert.Equal("", hinfo.OS);
             Assert.DoesNotContain(response.Answer, record => record.Type == DnsResourceRecordType.A);
             Assert.DoesNotContain(response.Answer, record => record.Type == DnsResourceRecordType.AAAA);
             Assert.DoesNotContain(response.Answer, record => record.Type == DnsResourceRecordType.TXT);
@@ -185,6 +186,39 @@ namespace DnsServerCore.Tests
             Assert.Contains(response.Answer, record => (record.Type == DnsResourceRecordType.A) || (record.Type == DnsResourceRecordType.TXT));
             Assert.Contains(response.Answer, record => record.Type == DnsResourceRecordType.RRSIG);
 
+            int dataTypes = response.Answer.Count(record => (record.Type != DnsResourceRecordType.RRSIG) && (record.Type != DnsResourceRecordType.NSEC) && (record.Type != DnsResourceRecordType.NSEC3));
+            Assert.Equal(1, dataTypes);
+        }
+
+        [Fact]
+        public async Task AnyBelowADelegationIsAReferral()
+        {
+            const string zone = "any-delegation.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "delegated." + zone, DnsResourceRecordType.NS, new DnsNSRecordData("ns1.example.net"));
+
+            DnsDatagram response = await _dns.QueryAsync("host.delegated." + zone, DnsResourceRecordType.ANY);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.False(response.AuthoritativeAnswer);
+            Assert.Empty(response.Answer);
+            Assert.DoesNotContain(response.Answer ?? [], record => record.Type == DnsResourceRecordType.HINFO);
+            Assert.NotNull(DnsTest.Find(response.Authority, DnsResourceRecordType.NS, "delegated." + zone));
+        }
+
+        [Fact(Skip = "Unsigned authoritative ANY under DO still returns synthetic HINFO until DNSSEC-aware ANY selection is extended to unsigned zones.")]
+        public async Task DnssecOkOnAnUnsignedZoneReturnsOneRrsetNotHinfo()
+        {
+            const string zone = "any-do-unsigned.example";
+            const string name = "www." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, name, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.86")));
+            _dns.Add(zone, name, DnsResourceRecordType.TXT, new DnsTXTRecordData("two-types"));
+
+            DnsDatagram response = await _dns.QueryAsync(name, DnsResourceRecordType.ANY, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.DoesNotContain(response.Answer, record => record.Type == DnsResourceRecordType.HINFO);
             int dataTypes = response.Answer.Count(record => (record.Type != DnsResourceRecordType.RRSIG) && (record.Type != DnsResourceRecordType.NSEC) && (record.Type != DnsResourceRecordType.NSEC3));
             Assert.Equal(1, dataTypes);
         }

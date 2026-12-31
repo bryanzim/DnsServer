@@ -38,5 +38,26 @@ namespace DnsServerCore.Tests
             Assert.False(response.AuthoritativeAnswer, DnsTest.Describe(response));
             Assert.Equal(DnsResponseCode.Refused, response.RCODE);
         }
+
+        [Fact]
+        public async Task StubStopsAnsweringOnceSoaExpireHasPassed()
+        {
+            const string zone = "expired-stub.example";
+            NameServerAddress primary = new NameServerAddress(new IPEndPoint(IPAddress.Loopback, 1), DnsTransportProtocol.Tcp);
+            AuthZoneInfo info = await _dns.Server.AuthZoneManager.CreateStubZoneAsync(zone, [primary], true);
+            Assert.NotNull(info);
+
+            StubZone stub = Assert.IsType<StubZone>(info.ApexZone);
+            stub.ConsumeRefreshTimerTriggeredForTests();
+            //simulate an active stub whose EXPIRE instant has already passed but the refresh timer has not run yet
+            stub.SetExpiryStateForTests(DateTime.UtcNow.AddSeconds(-1), false);
+
+            Assert.True(stub.IsExpired);
+            Assert.False(stub.IsActive);
+
+            DnsDatagram response = await _dns.QueryAsync(zone, DnsResourceRecordType.SOA);
+            Assert.False(response.AuthoritativeAnswer, DnsTest.Describe(response));
+            Assert.Equal(DnsResponseCode.Refused, response.RCODE);
+        }
     }
 }

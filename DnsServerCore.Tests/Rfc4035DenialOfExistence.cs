@@ -1,4 +1,5 @@
 using DnsServerCore.Dns.Dnssec;
+using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Threading.Tasks;
@@ -209,6 +210,73 @@ namespace DnsServerCore.Tests
             }
 
             return count;
+        }
+
+        [Fact]
+        public async Task SignedPositiveAnswerWithoutDoOmitsDnssecRecords()
+        {
+            const string zone = "signed-no-do.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "www." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.77")));
+            Sign(zone, false);
+
+            DnsDatagram withDo = await _dns.QueryAsync("www." + zone, DnsResourceRecordType.A, true);
+            Assert.NotNull(DnsTest.Find(withDo.Answer, DnsResourceRecordType.RRSIG, "www." + zone));
+
+            DnsDatagram withoutDo = await _dns.QueryAsync("www." + zone, DnsResourceRecordType.A, false);
+            Assert.Equal(DnsResponseCode.NoError, withoutDo.RCODE);
+            Assert.NotNull(DnsTest.Find(withoutDo.Answer, DnsResourceRecordType.A, "www." + zone));
+            Assert.DoesNotContain(withoutDo.Answer, record => record.Type == DnsResourceRecordType.RRSIG);
+            Assert.DoesNotContain(withoutDo.Authority ?? [], record => record.Type == DnsResourceRecordType.NSEC);
+        }
+
+        [Fact]
+        public async Task SignedDelegationReferralWithDoIncludesDsOrNsecProof()
+        {
+            const string zone = "signed-ref.parent.example";
+            const string child = "delegated." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, child, DnsResourceRecordType.NS, new DnsNSRecordData("ns." + child));
+            Sign(zone, false);
+
+            DnsDatagram response = await _dns.QueryAsync("www." + child, DnsResourceRecordType.A, true);
+
+            Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+            Assert.False(response.AuthoritativeAnswer, DnsTest.Describe(response));
+            bool hasDs = DnsTest.Find(response.Authority, DnsResourceRecordType.DS, child) is not null;
+            bool hasNsec = DnsTest.ContainsType(response.Authority, DnsResourceRecordType.NSEC);
+            Assert.True(hasDs || hasNsec, DnsTest.Describe(response));
+            if (hasDs)
+                Assert.NotNull(DnsTest.Find(response.Authority, DnsResourceRecordType.RRSIG, child));
+        }
+
+        [Fact]
+        public async Task SignedNsecNxDomainProofIncludesCoveringRecords()
+        {
+            const string zone = "signed-proof-shape.example";
+            _dns.CreateZone(zone);
+            _dns.Add(zone, "m." + zone, DnsResourceRecordType.A, new DnsARecordData(IPAddress.Parse("192.0.2.78")));
+            Sign(zone, false);
+
+            DnsDatagram missing = await _dns.QueryAsync("gone." + zone, DnsResourceRecordType.A, true);
+
+            Assert.Equal(DnsResponseCode.NxDomain, missing.RCODE);
+            Assert.True(CountType(missing.Authority, DnsResourceRecordType.NSEC) >= 1, DnsTest.Describe(missing));
+        }
+
+        [Fact]
+        public async Task SignedReferralNameServerIsUnsignedUnderDo()
+        {
+            const string zone = "signed-ns-cut.parent.example";
+            const string child = "child." + zone;
+            _dns.CreateZone(zone);
+            _dns.Add(zone, child, DnsResourceRecordType.NS, new DnsNSRecordData("ns." + child));
+            Sign(zone, false);
+
+            DnsDatagram response = await _dns.QueryAsync("www." + child, DnsResourceRecordType.A, true);
+
+            DnsResourceRecord ns = Assert.IsType<DnsResourceRecord>(DnsTest.Find(response.Authority, DnsResourceRecordType.NS, child));
+            Assert.DoesNotContain(response.Authority, record => (record.Type == DnsResourceRecordType.RRSIG) && record.Name.Equals(ns.Name, StringComparison.OrdinalIgnoreCase) && ((DnsRRSIGRecordData)record.RDATA).TypeCovered == DnsResourceRecordType.NS);
         }
 
         void Sign(string zone, bool nsec3)

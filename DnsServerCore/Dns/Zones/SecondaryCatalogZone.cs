@@ -813,8 +813,9 @@ namespace DnsServerCore.Dns.Zones
                             break;
 
                         case AuthZoneType.Forwarder:
+                        case AuthZoneType.SecondaryForwarder:
                             {
-                                //create secondary forwarder zone
+                                //create secondary forwarder zone (catalog Forwarder and SecondaryForwarder zone-type both map here)
                                 try
                                 {
                                     AuthZoneInfo zoneInfo = _dnsServer.AuthZoneManager.CreateSecondaryForwarderZone(zoneName, PrimaryNameServerAddresses, PrimaryZoneTransferProtocol, PrimaryZoneTransferTsigKeyName);
@@ -1377,6 +1378,7 @@ namespace DnsServerCore.Dns.Zones
                 {
                     case AuthZoneType.Primary:
                     case AuthZoneType.Secondary:
+                    case AuthZoneType.SecondaryForwarder:
                     case AuthZoneType.Stub:
                     case AuthZoneType.Forwarder:
                         return zoneType;

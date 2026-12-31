@@ -1,5 +1,9 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
+using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using DnsServerCore.Dns;
 using TechnitiumLibrary.Net.Dns;
@@ -134,6 +138,53 @@ namespace DnsServerCore.Tests
         }
 
         [Fact]
+        public void CachedNodataForOneTypeDoesNotHideAnotherType()
+        {
+            const string name = "dual-type.nodata-cache.example";
+            DnsResourceRecord address = new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 300, new DnsARecordData(IPAddress.Parse("192.0.2.63")));
+            DnsResourceRecord soa = new DnsResourceRecord("nodata-cache.example", DnsResourceRecordType.SOA, DnsClass.IN, 60, new DnsSOARecordData("ns.example", "hostadmin.nodata-cache.example", 1, 900, 300, 86400, 60));
+            _dns.Server.CacheZoneManager.CacheResponse(Response(name, DnsResourceRecordType.A, DnsResponseCode.NoError, [address], null));
+            _dns.Server.CacheZoneManager.CacheResponse(new DnsDatagram(0, true, DnsOpcode.StandardQuery, true, false, false, true, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.AAAA, DnsClass.IN)], null, [soa]));
+
+            DnsDatagram cachedA = _dns.Server.CacheZoneManager.Query(Question(name, DnsResourceRecordType.A), false);
+            Assert.NotNull(cachedA);
+            Assert.Equal(DnsResponseCode.NoError, cachedA.RCODE);
+            Assert.NotNull(DnsTest.Find(cachedA.Answer, DnsResourceRecordType.A, name));
+
+            DnsDatagram cachedAaaa = _dns.Server.CacheZoneManager.Query(Question(name, DnsResourceRecordType.AAAA), false);
+            Assert.NotNull(cachedAaaa);
+            Assert.Equal(DnsResponseCode.NoError, cachedAaaa.RCODE);
+            Assert.Null(DnsTest.Find(cachedAaaa.Answer, DnsResourceRecordType.AAAA));
+            Assert.NotNull(DnsTest.Find(cachedAaaa.Authority, DnsResourceRecordType.SOA, "nodata-cache.example"));
+        }
+
+        [Fact]
+        public async Task StaleNxDomainAnswerAddsExtendedDnsError()
+        {
+            const string name = "gone.stale-nx.example";
+            _dns.Server.CacheZoneManager.ServeStaleTtl = 3600;
+            DnsResourceRecord soa = new DnsResourceRecord("stale-nx.example", DnsResourceRecordType.SOA, DnsClass.IN, 60, new DnsSOARecordData("ns.example", "hostadmin.stale-nx.example", 1, 900, 300, 86400, 60));
+            _dns.Server.CacheZoneManager.CacheResponse(Response(name, DnsResourceRecordType.A, DnsResponseCode.NxDomain, null, [soa]));
+
+            List<DnsResourceRecord> stored = new List<DnsResourceRecord>();
+            _dns.Server.CacheZoneManager.ListAllRecords(name, stored);
+            Assert.NotEmpty(stored);
+
+            foreach (DnsResourceRecord record in stored)
+                record.ResetExpiry(0);
+
+            await Task.Delay(100);
+
+            Assert.Null(_dns.Server.CacheZoneManager.Query(Question(name, DnsResourceRecordType.A), false));
+
+            DnsDatagram stale = _dns.Server.CacheZoneManager.Query(DnssecQuestion(name, DnsResourceRecordType.A), true);
+            Assert.NotNull(stale);
+            Assert.Equal(DnsResponseCode.NxDomain, stale.RCODE);
+            Assert.NotNull(stale.EDNS);
+            Assert.Contains(stale.EDNS.Options, option => option.Code == EDnsOptionCode.EXTENDED_DNS_ERROR && ((EDnsExtendedDnsErrorOptionData)option.Data).InfoCode == EDnsExtendedDnsErrorCode.StaleNxDomainAnswer);
+        }
+
+        [Fact]
         public async Task ExpiredFailureCacheIsNotServedStale()
         {
             const string name = "broken.stale-failure.example";
@@ -151,6 +202,97 @@ namespace DnsServerCore.Tests
 
             Assert.Null(_dns.Server.CacheZoneManager.Query(Question(name, DnsResourceRecordType.A), false));
             Assert.Null(_dns.Server.CacheZoneManager.Query(Question(name, DnsResourceRecordType.A), true));
+        }
+
+        [Fact]
+        public async Task WaitThenServeStaleReturnsCachedAnswerWhileResolverIsSlow()
+        {
+            //RFC 8767: after the short wait budget, serve stale while recursion continues
+            const string name = "www.wait-stale.example";
+            using Socket listener = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            int port = ((IPEndPoint)listener.LocalEndPoint).Port;
+            using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            Task serve = ServeDelayedAsync(listener, TimeSpan.FromSeconds(5), cts.Token);
+
+            bool previousServeStale = _dns.Server.ServeStale;
+            int previousMaxWait = _dns.Server.ServeStaleMaxWaitTime;
+            int previousRetries = _dns.Server.ForwarderRetries;
+            int previousTimeout = _dns.Server.ForwarderTimeout;
+            IReadOnlyList<NameServerAddress> previousForwarders = _dns.Server.Forwarders;
+            uint previousServeStaleTtl = _dns.Server.CacheZoneManager.ServeStaleTtl;
+
+            _dns.Server.ServeStale = true;
+            _dns.Server.ServeStaleMaxWaitTime = 300;
+            _dns.Server.ForwarderRetries = 1;
+            _dns.Server.ForwarderTimeout = 8000;
+            _dns.Server.Forwarders = [new NameServerAddress(new IPEndPoint(IPAddress.Loopback, port))];
+            _dns.Server.CacheZoneManager.ServeStaleTtl = 3600;
+
+            try
+            {
+                DnsResourceRecord address = new DnsResourceRecord(name, DnsResourceRecordType.A, DnsClass.IN, 30, new DnsARecordData(IPAddress.Parse("192.0.2.60")));
+                _dns.Server.CacheZoneManager.CacheResponse(Response(name, DnsResourceRecordType.A, DnsResponseCode.NoError, [address], null));
+
+                List<DnsResourceRecord> stored = new List<DnsResourceRecord>();
+                _dns.Server.CacheZoneManager.ListAllRecords(name, stored);
+                Assert.NotEmpty(stored);
+                foreach (DnsResourceRecord record in stored)
+                    record.ResetExpiry(0);
+
+                await Task.Delay(100);
+                Assert.Null(_dns.Server.CacheZoneManager.Query(Question(name, DnsResourceRecordType.A), false));
+
+                DnsDatagram request = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(name, DnsResourceRecordType.A, DnsClass.IN)]);
+                DnsDatagram response = await _dns.Server.DirectQueryAsync(request, 5000);
+
+                Assert.Equal(DnsResponseCode.NoError, response.RCODE);
+                DnsResourceRecord answer = DnsTest.Find(response.Answer, DnsResourceRecordType.A, name);
+                Assert.NotNull(answer);
+                Assert.Equal(IPAddress.Parse("192.0.2.60"), ((DnsARecordData)answer.RDATA).Address);
+            }
+            finally
+            {
+                _dns.Server.ServeStale = previousServeStale;
+                _dns.Server.ServeStaleMaxWaitTime = previousMaxWait;
+                _dns.Server.ForwarderRetries = previousRetries;
+                _dns.Server.ForwarderTimeout = previousTimeout;
+                _dns.Server.Forwarders = previousForwarders;
+                _dns.Server.CacheZoneManager.ServeStaleTtl = previousServeStaleTtl;
+                cts.Cancel();
+                try { await serve; } catch (OperationCanceledException) { } catch (SocketException) { }
+            }
+        }
+
+        static async Task ServeDelayedAsync(Socket listener, TimeSpan delay, CancellationToken cancellationToken)
+        {
+            byte[] buffer = new byte[512];
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                SocketReceiveFromResult received;
+                try
+                {
+                    received = await listener.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                await Task.Delay(delay, cancellationToken);
+
+                DnsDatagram request;
+                using (MemoryStream stream = new MemoryStream(buffer, 0, received.ReceivedBytes))
+                    request = DnsDatagram.ReadFrom(stream);
+
+                DnsResourceRecord answer = new DnsResourceRecord(request.Question[0].Name, DnsResourceRecordType.A, DnsClass.IN, 60, new DnsARecordData(IPAddress.Parse("192.0.2.99")));
+                DnsDatagram response = new DnsDatagram(request.Identifier, true, DnsOpcode.StandardQuery, false, false, request.RecursionDesired, true, false, false, DnsResponseCode.NoError, request.Question, [answer]);
+                using (MemoryStream stream = new MemoryStream(buffer))
+                {
+                    response.WriteTo(stream);
+                    await listener.SendToAsync(new ArraySegment<byte>(buffer, 0, (int)stream.Position), SocketFlags.None, received.RemoteEndPoint, cancellationToken);
+                }
+            }
         }
 
         static DnsDatagram Question(string name, DnsResourceRecordType type)
